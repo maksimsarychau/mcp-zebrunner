@@ -2765,6 +2765,7 @@ Read-only tool: `adv_get_launch_console_logs`. Reference data: project **DEMO**,
 
 ### Regression checks
 
+- Routing evals for these prompts live in `tests/eval/eval-console-log-tools.ts` (5 positive + 3 negative cases; 6 of them in the cloud suite). Run with `npm run test:eval:console-logs` (needs an LLM API key; Layer 1 does not execute tools).
 - `npm run self-check` is green (contract diff shows `adv_get_launch_console_logs` as the only new tool vs 9.4.4 besides the three artifact tools).
 - A launch without `ciRunId` returns a clear message; an attempt whose storage was removed returns `status: "removed"`.
 
