@@ -32,6 +32,7 @@ export const TOOL_SMOKE_INPUTS: Record<string, Record<string, unknown>> = {
   adv_analyze_screenshot: { screenshot_url: "/files/sample" },
   adv_list_test_artifacts: { projectKey: "MCP", launchId: 1 },
   adv_get_file_metadata: { uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
+  adv_get_launch_console_logs: { projectKey: "MCP", launchId: 1 },
   adv_download_artifact: { uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
   adv_analyze_test_execution_video: { projectKey: "MCP", testRunId: 1, testId: 1 },
   adv_detailed_analyze_launch_failures: { projectKey: "MCP", testRunId: 1 },

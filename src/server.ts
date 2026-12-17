@@ -8183,6 +8183,61 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   );
 
   server.registerTool(
+    "get_launch_console_logs",
+    {
+      description:
+        "🖥️ Read the CONSOLE (executor / CI runner) log of a launch attempt - the 'Logs' view of an automation launch (not per-test logs). " +
+        "The whole log is downloaded page by page (1000 lines per call upstream, can be 100k+ lines) and cached for 10 minutes, then you choose what to see: " +
+        "tail (default: last 200 lines), head, offset+limit paging, or grep (regex, optional context lines, invert) plus since/until time range. " +
+        "Need everything? saveToFile=true (or outputPath) writes the COMPLETE log to a local file (default folder zebrunner-artifacts/ or ZEBRUNNER_ARTIFACT_DIRS; no 10 MiB cap) for local processing. " +
+        "Resolves launch uuid (ciRunId) and attempt uuid itself; attempt defaults to the latest run. " +
+        "full=true returns the ENTIRE log inline (up to 8 MiB; larger logs are clipped with a pointer to saveToFile). Inline output otherwise is capped by maxBytes (default 200 KiB, max 2 MiB). " +
+        "💡 TIP: Can be auto-invoked from a Zebrunner launch URL (e.g. https://workspace.zebrunner.com/projects/PROJECT/automation-launches/LAUNCH_ID?launchView=bG9ncw%3D%3D&attemptId=...) - pass it as `url`; projectKey, launchId and the attempt are taken from it. " +
+        "Logs may contain secrets printed by the CI job; read-only.",
+      inputSchema: {
+        projectKey: z.string().min(1).optional().describe("Project key (e.g., 'MFPAND') - required unless projectId is given"),
+        projectId: z.number().int().positive().optional().describe("Project ID (alternative to projectKey)"),
+        launchId: z.number().int().positive().optional().describe("Launch ID (number from the launch URL); not needed when url is given"),
+        url: z.string().min(1).optional().describe("Zebrunner launch URL (…/projects/KEY/automation-launches/ID?…&attemptId=…); projectKey, launchId and attempt are parsed from it"),
+        full: z.boolean().optional().describe("Return the entire log inline (up to 8 MiB) instead of a selection; for bigger logs use saveToFile"),
+        attempt: z.union([z.literal("latest"), z.number().int().positive()]).optional().describe("Attempt: 'latest' (default) or 1-based number (1 = first run, 2 = first re-run...)"),
+        attemptUuid: z.string().min(1).optional().describe("Explicit attempt uuid (overrides attempt)"),
+        tail: z.number().int().positive().optional().describe("Return the last N lines (default 200 when no other selector is used)"),
+        head: z.number().int().positive().optional().describe("Return the first N lines"),
+        offset: z.number().int().min(0).optional().describe("0-based line offset to start from (paging); use with limit"),
+        limit: z.number().int().positive().optional().describe("Lines per page with offset (default 500)"),
+        grep: z.string().min(1).max(500).optional().describe("Regex to filter message text (case-insensitive by default), e.g. 'FAIL|Exception|ERROR'"),
+        ignoreCase: z.boolean().optional().describe("Case-insensitive grep (default true)"),
+        invert: z.boolean().optional().describe("Return lines NOT matching grep"),
+        context: z.number().int().min(0).max(20).optional().describe("Lines of context around each grep match (default 0)"),
+        maxMatches: z.number().int().positive().optional().describe("Cap on grep matches returned; the LAST matches are kept (default 200)"),
+        since: z.string().optional().describe("ISO timestamp lower bound, e.g. '2026-12-16T10:00:00Z'"),
+        until: z.string().optional().describe("ISO timestamp upper bound"),
+        maxBytes: z.number().int().positive().optional().describe("Inline output limit in bytes (default 204800, max 2097152)"),
+        saveToFile: z.boolean().optional().describe("Save the complete (time-filtered) log to a local file and return its path"),
+        outputPath: z.string().optional().describe("Save path (relative = inside default artifact folder; absolute must be inside an allowed folder). Implies saveToFile"),
+        refresh: z.boolean().optional().describe("Ignore the 10-minute cache and download again (use for launches still running)"),
+        maxPages: z.number().int().positive().max(2000).optional().describe("Safety cap on 1000-line pages downloaded (default 1000 = 1M lines)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_get_launch_console_logs called", args);
+        return await reportingHandlers.consoleLogHandlers.getLaunchConsoleLogs(args);
+      } catch (error: any) {
+        debugLog("Error in adv_get_launch_console_logs", { error: error.message, args });
+        return { content: [{ type: "text" as const, text: `❌ Error getting launch console logs: ${error.message}` }] };
+      }
+    }
+  );
+
+  server.registerTool(
     "analyze_test_execution_video",
     {
       description: "🎬 Download and analyze test execution video with Claude Vision - extracts frames, compares with test case, and predicts if failure is bug or test issue. NEW: Analysis depth modes (quick/standard/detailed), parallel frame extraction, similar failures search, and historical trends analysis!",
