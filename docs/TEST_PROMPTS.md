@@ -27,6 +27,7 @@
 19. [Pagination & suite-scope regression (v9.4.2)](#19-pagination--suite-scope-regression-v942)
 20. [Jira automation plan (v9.4.3)](#20-jira-automation-plan-v943)
 21. [Artifacts and artifact-aware analysis (v9.4.5)](#21-artifacts-and-artifact-aware-analysis-v945)
+22. [Launch console logs (v9.4.6)](#22-launch-console-logs-v946)
 
 ---
 
@@ -870,7 +871,7 @@
 **Prompt 1 — Tool summary (default)**
 > Give me a summary of all available Zebrunner MCP tools.
 
-**Expected:** Returns categorized list of all **79** registered `adv_*` tools with brief descriptions. The summary footer includes "Additional MCP Capabilities" with **22** prompt and **15** resource counts.
+**Expected:** Returns categorized list of all **80** registered `adv_*` tools with brief descriptions. The summary footer includes "Additional MCP Capabilities" with **22** prompt and **15** resource counts.
 
 **Prompt 2 — Specific tool details**
 > Show me detailed info for the adv_analyze_regression_runtime tool with examples.
@@ -1888,7 +1889,7 @@ MCP prompts provide pre-built, tested workflow instructions accessible via the `
 
 ## 16. Tool Annotations *(v7.2.2)*
 
-All **79** registered `adv_*` tools include MCP Tool Annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint) that inform clients about tool behavior characteristics. (Unit smoke coverage still exercises **70** inline registrations; handler-module tools are covered via `tools.json` sync and dedicated tests.)
+All **80** registered `adv_*` tools include MCP Tool Annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint) that inform clients about tool behavior characteristics. (Unit smoke coverage still exercises **70** inline registrations; handler-module tools are covered via `tools.json` sync and dedicated tests.)
 
 **Verification 1 — Read-only tools respected**
 > In the MCP Inspector, examine any read-only tool (e.g., `adv_list_test_suites`). Check its annotations.
@@ -2722,4 +2723,51 @@ Read-only tools: `adv_list_test_artifacts`, `adv_get_file_metadata`, `adv_downlo
 
 ---
 
-*Last Updated: v9.4.5 — November 2026 (§21 artifacts; v9.4.4 steering/routing for test-run env/config; §20 Jira plan from v9.4.3)*
+## 22. Launch console logs (v9.4.6)
+
+Read-only tool: `adv_get_launch_console_logs`. Reference data: project **DEMO**, launch **12345** (console log of ~20,000 lines), URL `https://your-workspace.zebrunner.com/projects/DEMO/automation-launches/12345?launchView=bG9ncw%3D%3D&attemptId=<base64 attempt uuid>`.
+
+### Prompt 1 — Paste a launch URL
+
+> Check all logs https://your-workspace.zebrunner.com/projects/DEMO/automation-launches/12345?launchView=bG9ncw%3D%3D&attemptId=<id>
+
+**Expected:** `adv_get_launch_console_logs` with `url` (project, launch and attempt parsed from it). For "all logs" the model uses `full: true`, or `saveToFile: true` when the log is too large to read inline.
+
+### Prompt 2 — Tail
+
+> Show the last 100 lines of the console log of launch 12345 in DEMO.
+
+**Expected:** `tail: 100`. Output header shows `totalLines`, `attempt`, `source` (downloaded or cache).
+
+### Prompt 3 — Grep with context
+
+> Find "Exception" or "FAILED" in the console log of launch 12345 (DEMO) and show 2 lines around each hit.
+
+**Expected:** `grep: "Exception|FAILED"`, `context: 2`. Matches are marked with `>`; `totalMatches` reports all hits and the last `maxMatches` (default 200) are shown.
+
+### Prompt 4 — Paging
+
+> Show lines 5000 to 5500 of the console log of launch 12345 in DEMO.
+
+**Expected:** `offset: 4999`, `limit: 501` (line numbers in the output are 1-based). Second call is served from the 10-minute cache.
+
+### Prompt 5 — Whole log
+
+> Get the complete console log of launch 12345 in DEMO.
+
+**Expected:** `full: true` (inline up to 8 MiB) or `saveToFile: true` (path returned; no size cap). In HTTP mode `saveToFile` is refused unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`.
+
+### Prompt 6 — Re-run attempt and time window
+
+> Show console log errors of the second attempt of launch 12345 between 10:00 and 11:00 UTC on 2026-12-16.
+
+**Expected:** `attempt: 2`, `since`/`until` ISO timestamps, `grep: "ERROR"`.
+
+### Regression checks
+
+- `npm run self-check` is green (contract diff shows `adv_get_launch_console_logs` as the only new tool vs 9.4.4 besides the three artifact tools).
+- A launch without `ciRunId` returns a clear message; an attempt whose storage was removed returns `status: "removed"`.
+
+---
+
+*Last Updated: v9.4.6 — December 2026 (§22 launch console logs; §21 artifacts; v9.4.4 steering/routing for test-run env/config; §20 Jira plan from v9.4.3)*

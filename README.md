@@ -6,6 +6,8 @@ A **Model Context Protocol (MCP)** server that brings advanced analytics, report
 
 > Tool naming: every tool on this server is registered under the canonical `adv_<name>` form (e.g. `adv_create_test_case`, `adv_list_test_runs`) so it never collides with the official Zebrunner MCP. The legacy names are kept as **deprecated aliases** so prompts/scripts that called the old names continue to work for now; aliases will be removed in the next major release. 
 
+> 🆕 **v9.4.6** — **Read launch console logs:** new read-only tool **`adv_get_launch_console_logs`** reads the full CI console log of a launch attempt (can be 100k+ lines): last N lines, grep with context, paging, the whole log inline (`full`), or saved to a local file (`saveToFile`). Paste a launch URL (`…/automation-launches/12345?launchView=…&attemptId=…`) and it works. See [change-logs.md](change-logs.md#v946--launch-console-logs-adv_get_launch_console_logs).
+>
 > 🆕 **v9.4.5** — **Artifacts you can actually read:** new read-only tools **`adv_list_test_artifacts`**, **`adv_get_file_metadata`**, **`adv_download_artifact`** (page source XML, logs, links attached by automation). Failure analysis (**`adv_analyze_test_failure`**, **`adv_detailed_analyze_launch_failures`**, **`adv_analyze_test_execution_video`**) now lists artifacts and reads the failure page source (crash/permission dialog, keyboard, locator present or missing) to refine the classification. `adv_download_test_screenshot` no longer fails on XML. Plus API gap fixes and a new `npm run self-check` regression safety net. See [change-logs.md](change-logs.md#v945--artifact-tools-and-artifact-aware-analysis).
 >
 > **v9.4.4** — Test-run metadata agent UX: post-mutation steering hints (discover env/config before update; import does not set badges); dual-MCP routing resource for environments vs Build/Platform; richer tool-intel for **`adv_manage_test_run`**. Builds on v9.4.3 env contract — see [change-logs.md](change-logs.md#v944--test-run-metadata-agent-ux).
@@ -648,7 +650,7 @@ Inside chat, ask `adv_about_mcp_tools` with `mode: "routing"` or open the
 
 ## 🛠️ Available Tools
 
-Once connected, you can use these tools through natural language in your AI assistant. This section highlights all **79** `adv_*` tools (see [`tools.json`](tools.json)) organized by category. For the complete catalog with natural-language examples for every tool, see **[TOOLS_CATALOG.md](TOOLS_CATALOG.md)**.
+Once connected, you can use these tools through natural language in your AI assistant. This section highlights all **80** `adv_*` tools (see [`tools.json`](tools.json)) organized by category. For the complete catalog with natural-language examples for every tool, see **[TOOLS_CATALOG.md](TOOLS_CATALOG.md)**.
 
 **Dashboard widgets:** All **22** Zebrunner dashboard templates have MCP coverage (v9.2.5). See **[docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md) §18** for example prompts and `npm run test:api` verification.
 
@@ -958,7 +960,15 @@ Read-only access to the files automation attaches to launches and tests (Public 
 | -------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------- |
 | `adv_list_test_artifacts`  | List artifacts of a launch/test with name, kind (`file`/`reference`) and uuid; no downloads                | `"List artifacts of launch 12345 in project DEMO"`                     | **QA Engineers, Automation Engineers** |
 | `adv_get_file_metadata`    | Name, content type and size of a file by uuid without downloading it                                     | `"Get metadata for file aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"`            | **Automation Engineers, Developers**   |
+| `adv_get_launch_console_logs` | Console (CI executor) log of a launch attempt: tail / head / paging / grep, whole log inline (`full`) or saved to a file; accepts a launch `url` | `"Check all logs https://your-workspace.zebrunner.com/projects/DEMO/automation-launches/12345?launchView=bG9ncw%3D%3D"`, `"Grep the console log of launch 12345 in DEMO for Exception"` | **QA Engineers, SDETs, Developers** |
 | `adv_download_artifact`    | Read (inline, default 1 MiB) or save (up to 10 MiB) one artifact; optional `redact` (off by default)     | `"Download the failure page source for test 67890 in launch 12345"`    | **QA Engineers, SDETs, Developers**    |
+
+**Console log examples** (`adv_get_launch_console_logs`):
+
+- `"Check all logs https://your-workspace.zebrunner.com/projects/DEMO/automation-launches/12345?launchView=bG9ncw%3D%3D&attemptId=<id>"` → whole log (`url` + `full: true`), or saved to a file when it is too large to read inline.
+- `"Show the last 100 lines of the console log of launch 12345 in DEMO"` → `tail: 100`.
+- `"Find Exception or FAILED in the console log of launch 12345 (DEMO) with 2 lines of context"` → `grep: "Exception|FAILED"`, `context: 2`.
+- `"Save the full console log of launch 12345 in DEMO to a file"` → `saveToFile: true` (then process it locally).
 
 Storage: analysis tools read artifacts in memory and never save them. Downloads return text inline; only binaries or an explicit `outputPath` are saved. Saved folders are private (`0700`), files are `0600`, existing files and symlinks are never overwritten, and files in the default temp folders are deleted after `ZEBRUNNER_ARTIFACT_TTL_MINUTES` (default 60). In HTTP mode artifacts and screenshots are not saved to the server's disk unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`: text comes back inline, screenshots come back inline as base64 (up to 10 MiB), and `outputPath` is refused. Video frame extraction and the dashboard reports still write to the server's temp or output folders in every mode.
 
@@ -2021,7 +2031,7 @@ Leverage intelligent validation:
 
 ### 📖 Tool References
 
-- **[TOOLS_CATALOG.md](TOOLS_CATALOG.md)** - Complete catalog of all **79** `adv_*` tools with natural language examples
+- **[TOOLS_CATALOG.md](TOOLS_CATALOG.md)** - Complete catalog of all **80** `adv_*` tools with natural language examples
 - **[docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md)** - Test prompts per tool; **§18** covers all **22 dashboard widgets** (MCP + API verify)
 - **[docs/archive/TCM_TAM_WIDGET_BACKLOG.md](docs/archive/TCM_TAM_WIDGET_BACKLOG.md)** - Archived widget template ↔ MCP matrix (live: TEST_PROMPTS §18)
 - **[docs/RESOURCES_AND_PROMPTS.md](docs/RESOURCES_AND_PROMPTS.md)** - MCP Resources & Prompts — full usage guide, reference tables, and contributor guide

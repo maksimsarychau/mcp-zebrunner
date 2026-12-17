@@ -1,6 +1,6 @@
 {
   "name": "mcp-zebrunner",
-  "version": "9.4.5",
+  "version": "9.4.6",
   "type": "module",
   "description": "Advanced Zebrunner MCP Server — analytics, reporting, and safe mutations for Zebrunner. Complements the official Zebrunner MCP (beta). Tools registered as adv_<name> with legacy aliases kept for backward compatibility.",
   "mcpName": "io.github.maksimsarychau/mcp-zebrunner",
@@ -83,7 +83,7 @@
     "@ffprobe-installer/ffprobe": "^2.1.2",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "axios": "^1.19.0",
-    "dotenv": "^17.4.2",
+    "dotenv": "^18.0.10",
     "fluent-ffmpeg": "^2.1.3",
     "form-data": "^4.0.5",
     "sharp": "^0.35.3",
@@ -91,7 +91,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "^0.115.0",
+    "@anthropic-ai/sdk": "^1.22.0",
     "@google/generative-ai": "^0.24.1",
     "@types/express": "^5.0.6",
     "@types/fluent-ffmpeg": "^2.1.24",

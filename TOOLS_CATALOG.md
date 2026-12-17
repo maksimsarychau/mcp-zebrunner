@@ -2,6 +2,8 @@
 
 Complete reference of all available tools with natural language usage examples.
 
+> **v9.4.6:** New read-only tool [`adv_get_launch_console_logs`](#adv_get_launch_console_logs) reads the full console (CI executor) log of a launch attempt — tail, grep, paging, whole log inline or saved to a file; accepts a launch URL. See [change-logs.md](change-logs.md#v946--launch-console-logs-adv_get_launch_console_logs).
+
 > **v9.4.5:** Artifacts become readable — new read-only tools [`adv_list_test_artifacts`](#adv_list_test_artifacts), [`adv_get_file_metadata`](#adv_get_file_metadata), [`adv_download_artifact`](#adv_download_artifact) (Public API v1 `/files`). Failure analysis ([`adv_analyze_test_failure`](#adv_analyze_test_failure), [`adv_detailed_analyze_launch_failures`](#adv_detailed_analyze_launch_failures), [`adv_analyze_test_execution_video`](#adv_analyze_test_execution_video)) now lists artifacts and reads the failure page source (crash/permission dialog, keyboard, locator present/missing). `adv_download_test_screenshot` no longer fails on XML. Opt-in artifact summaries on launch/flaky/bug tools. See [change-logs.md](change-logs.md#v945--artifact-tools-and-artifact-aware-analysis).
 
 > **v9.4.4:** Agent UX for test-run metadata — steering hints after manage/import mutations; richer [`adv_manage_test_run`](#adv_manage_test_run) catalog + dual-MCP routing for environments vs Build/Platform; import documented as **not** setting run env/config; mutation tools no longer labeled `(Beta)`. See [change-logs.md](change-logs.md#v944--test-run-metadata-agent-ux).
@@ -515,6 +517,18 @@ Weekly stability report for project MCP using:
 - "List the artifacts of launch 12345 in project DEMO"
 - "Which page source files are attached to test 67890 in launch 12345?"
 - "Show only file artifacts with 'page_source' in the name for launch 12345"
+
+### `adv_get_launch_console_logs`
+
+**Description:** Read the **console (CI executor) log** of a launch attempt — the "Logs" view of an automation launch, not per-test logs. Uses the platform `executor-logs` API (launch uuid = launch `ciRunId`; attempt uuid resolved automatically, `attempt` defaults to the latest run). The whole log is paged through (1000 lines per upstream call; logs can exceed 100k lines) and cached for 10 minutes, so follow-up calls with a different selector are fast. Select what to see: `tail` (default, last 200 lines), `head`, `offset` + `limit` paging, or `grep` (regex, `context`, `invert`, `maxMatches` keeps the last matches) with `since`/`until` time range. Inline output is capped by `maxBytes` (default 200 KiB, max 2 MiB). **Need everything:** `full=true` returns the entire log inline (up to 8 MiB; beyond that it is clipped with a pointer to `saveToFile`), and `saveToFile=true` (or `outputPath`) writes the complete log (`<ISO instant> <message>` per line) to `zebrunner-artifacts/` or a folder in `ZEBRUNNER_ARTIFACT_DIRS` (no 10 MiB cap; refused in HTTP mode unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`). **URL input:** pass a launch URL as `url` (`…/projects/KEY/automation-launches/ID?launchView=…&attemptId=…`); `projectKey`, `launchId` and the attempt are parsed from it. `refresh=true` re-downloads (for running launches); `maxPages` bounds the download. Logs may contain secrets printed by the CI job. Read-only.
+
+**Example Prompts:**
+
+- "Check all logs https://your-workspace.zebrunner.com/projects/DEMO/automation-launches/12345?launchView=bG9ncw%3D%3D&attemptId=<id>"
+- "Show the last 100 lines of the console log of launch 12345 in project DEMO"
+- "Grep the console log of launch 12345 in DEMO for 'Exception|FAILED' with 2 lines of context"
+- "Show lines 5000-5500 of the console log of launch 12345 (DEMO)"
+- "Save the full console log of launch 12345 in DEMO to a file"
 
 ### `adv_get_file_metadata`
 
@@ -1793,6 +1807,6 @@ For large datasets, you can specify filters and limits:
 
 ---
 
-**Last Updated:** v9.4.5 — November 2026 (catalog covers **79** `adv_*` tools in `tools.json`)
+**Last Updated:** v9.4.6 — December 2026 (catalog covers **80** `adv_*` tools in `tools.json`)
 
 For the latest features and updates, see [change-logs.md](change-logs.md).

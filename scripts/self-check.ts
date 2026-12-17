@@ -116,7 +116,7 @@ async function registrySmoke(): Promise<{ ok: boolean; detail?: string }> {
   const registered = new Set(adv.map((t) => t.name));
   for (const name of listed) if (!registered.has(name)) problems.push(`${name}: in tools.json but not registered`);
 
-  const readOnlyArtifactTools = ["adv_list_test_artifacts", "adv_get_file_metadata", "adv_download_artifact"];
+  const readOnlyArtifactTools = ["adv_list_test_artifacts", "adv_get_file_metadata", "adv_download_artifact", "adv_get_launch_console_logs"];
   for (const name of readOnlyArtifactTools) {
     const tool = adv.find((t) => t.name === name);
     if (!tool) problems.push(`${name}: not registered`);

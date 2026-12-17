@@ -107,7 +107,7 @@ MCP Zebrunner provides a natural‑language interface for test management. Inste
 - ⚠️ **MCP Registry** — publication in progress
 
 ### Scale
-- **79** `adv_*` tools in [`tools.json`](../tools.json) (**73** inline smoke-regression registrations + **6** handler-module tools)  
+- **80** `adv_*` tools in [`tools.json`](../tools.json) (**74** inline smoke-regression registrations + **6** handler-module tools)  
 - **22** MCP prompts (e.g. `/pass-rate`, `/jira-automation-plan`) and **14** resources  
 - **Multiple integrations** — Claude Desktop, Cursor, ChatGPT Desktop, IntelliJ IDEA, Docker  
 - **Artifact-aware failure analysis** (v9.4.5) — page sources, logs and links attached by automation are readable and used in root-cause analysis  
@@ -195,4 +195,4 @@ Planned enhancements:
 
 ---
 
-*Last Updated: v9.4.5 - November 2026*
+*Last Updated: v9.4.6 - December 2026*

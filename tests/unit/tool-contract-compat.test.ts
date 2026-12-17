@@ -32,6 +32,7 @@ const EXPECTED_NEW_TOOLS = new Set<string>([
   "adv_list_test_artifacts",
   "adv_get_file_metadata",
   "adv_download_artifact",
+  "adv_get_launch_console_logs",
 ]);
 
 /**
