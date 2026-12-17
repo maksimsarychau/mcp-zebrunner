@@ -12,6 +12,7 @@
  * 5. Top defect patterns
  */
 
+import { resolveReportWidgetPeriodInput } from "../../utils/widget-period.js";
 import {
   type ReportContext,
   type ReportInput,
@@ -45,6 +46,7 @@ export async function generateReleaseReadinessReport(
   input: ReportInput,
 ): Promise<ReportOutput> {
   const { projects, period, milestone, previous_milestone, targets } = input;
+  const widgetPeriodInput = resolveReportWidgetPeriodInput(input as unknown as Record<string, unknown>);
   const mergedTargets: PassRateTargets = { ...DEFAULT_TARGETS, ...(targets ?? {}) };
 
   const projectContexts = await ctx.resolveProjects(projects);
@@ -52,7 +54,7 @@ export async function generateReleaseReadinessReport(
   const assessments: PlatformReadiness[] = [];
 
   for (const pCtx of projectContexts) {
-    const assessment = await assessPlatform(ctx, pCtx, period, milestone, previous_milestone, mergedTargets);
+    const assessment = await assessPlatform(ctx, pCtx, period, milestone, previous_milestone, mergedTargets, widgetPeriodInput);
     assessments.push(assessment);
   }
 
@@ -67,15 +69,22 @@ async function assessPlatform(
   milestone: string | undefined,
   previousMilestone: string | undefined,
   targets: PassRateTargets,
+  widgetPeriodInput?: ReturnType<typeof resolveReportWidgetPeriodInput>,
 ): Promise<PlatformReadiness> {
   const checks: ReadinessCheck[] = [];
 
   // 1. Pass Rate
   let passRate: PassRateData | null = null;
   try {
-    passRate = await ctx.fetchPassRate(pCtx, period, milestone);
+    passRate = await ctx.fetchPassRate(pCtx, period, milestone, widgetPeriodInput);
     const target = targets[pCtx.alias.toLowerCase()] ?? targets[pCtx.alias] ?? 90;
-    if (passRate.passRate >= target) {
+    if (passRate.noMilestoneLaunches) {
+      checks.push({
+        name: 'Pass Rate',
+        status: 'WARN',
+        detail: passRate.milestoneNote ?? `No launches assigned to milestone "${milestone ?? ''}"`,
+      });
+    } else if (passRate.passRate >= target) {
       checks.push({ name: 'Pass Rate', status: 'PASS', detail: `${passRate.passRate}% (target: ${target}%)` });
     } else if (passRate.passRateExclKnown >= target) {
       checks.push({ name: 'Pass Rate', status: 'WARN', detail: `${passRate.passRate}% raw (${passRate.passRateExclKnown}% excl. known issues) — target: ${target}%` });
@@ -87,7 +96,7 @@ async function assessPlatform(
   }
 
   // 2. Unresolved Failures
-  if (passRate) {
+  if (passRate && !passRate.noMilestoneLaunches) {
     const unresolvedFailures = passRate.failed - passRate.knownIssue;
     if (unresolvedFailures <= 0) {
       checks.push({ name: 'Unresolved Failures', status: 'PASS', detail: `All ${passRate.failed} failures have linked issues` });
@@ -140,7 +149,7 @@ async function assessPlatform(
 
   // 5. Top Defects
   try {
-    const bugs = await ctx.fetchBugs(pCtx, period, 5, milestone);
+    const bugs = await ctx.fetchBugs(pCtx, period, 5, milestone, widgetPeriodInput);
     if (bugs.bugs.length === 0) {
       checks.push({ name: 'Top Defects', status: 'PASS', detail: 'No recurring defects found' });
     } else {

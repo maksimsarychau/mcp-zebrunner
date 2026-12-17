@@ -184,6 +184,19 @@ export const MetaSchema = z.object({
   hasPrevious: z.boolean().optional()
 });
 
+// File metadata (Public API v1: GET /files/{uuid}/metadata, GET /files/-/metadata)
+export const FileMetadataResourceSchema = z.object({
+  uuid: z.string(),
+  name: z.string().optional(),
+  type: z.string().optional(),
+  sizeInBytes: z.coerce.number().nullable().optional(),
+  contentType: z.string().nullable().optional(),
+  uploadedAt: z.string().nullable().optional(),
+  uploadedBy: z.coerce.number().nullable().optional(),
+}).passthrough();
+
+export type FileMetadata = z.infer<typeof FileMetadataResourceSchema>;
+
 // Generic paged response
 export const PagedResponseSchema = <T extends z.ZodTypeAny>(itemSchema: T): z.ZodObject<{
   items: z.ZodArray<T>;
@@ -224,12 +237,15 @@ export const PublicTestRunConfigurationSchema = z.object({
   })
 });
 
-// Test Run Environment
+// Test Run Environment — Zebrunner may omit `key` (id + name only); do not fail the whole response.
 export const PublicTestRunEnvironmentSchema = z.object({
   id: z.number(),
-  key: z.string(),
-  name: z.string()
-});
+  key: z.string().optional(),
+  name: z.string(),
+}).transform((env) => ({
+  ...env,
+  key: env.key ?? env.name,
+}));
 
 // Test Run Milestone
 export const PublicTestRunMilestoneSchema = z.object({
@@ -288,7 +304,7 @@ export const PublicTestRunTestCaseResourceSchema = z.object({
     }),
     details: z.string().nullable().optional(),
     issue: z.object({
-      type: z.enum(["JIRA", "GITHUB"]),
+      type: z.enum(["JIRA", "GITHUB", "AZURE_DEVOPS"]),
       id: z.string()
     }).nullable().optional(),
     executionTimeInMillis: z.number().nullable().optional(),
@@ -347,6 +363,16 @@ export const ConfigurationGroupsResponseSchema = z.object({
   items: z.array(ConfigurationGroupResourceSchema)
 });
 
+export const EnvironmentResourceSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  description: z.string().nullable().optional(),
+});
+
+export const EnvironmentsResponseSchema = z.object({
+  items: z.array(EnvironmentResourceSchema),
+});
+
 // Type exports for Public API
 export type PublicTestRunResource = z.infer<typeof PublicTestRunResourceSchema>;
 export type PublicTestRunTestCaseResource = z.infer<typeof PublicTestRunTestCaseResourceSchema>;
@@ -359,3 +385,5 @@ export type ResultStatusResource = z.infer<typeof ResultStatusResourceSchema>;
 export type ConfigurationGroupResource = z.infer<typeof ConfigurationGroupResourceSchema>;
 export type ResultStatusesResponse = z.infer<typeof ResultStatusesResponseSchema>;
 export type ConfigurationGroupsResponse = z.infer<typeof ConfigurationGroupsResponseSchema>;
+export type EnvironmentResource = z.infer<typeof EnvironmentResourceSchema>;
+export type EnvironmentsResponse = z.infer<typeof EnvironmentsResponseSchema>;

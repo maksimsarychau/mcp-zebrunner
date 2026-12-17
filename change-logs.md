@@ -1,7 +1,702 @@
 # Change Logs
 
-## v8.2.0
+## v9.4.5 — Artifact tools and artifact-aware analysis
 
+### Added
+
+- **`adv_list_test_artifacts`** — read-only list of launch-level and test-level artifacts (`kind: file` with `uuid`, `kind: reference` with a masked link). Data comes from the Reporting API `artifacts` fields already present on launches and tests, so no extra calls are needed; `includeMetadata` adds content type and size with one bulk call.
+- **`adv_get_file_metadata`** — `GET /files/{uuid}/metadata` (Public API v1) without downloading bytes; results cached in-process (files are immutable).
+- **`adv_download_artifact`** — `GET /files/{uuid}` by `uuid` or by `launchId` + `name` (+ `testId`). Text is returned inline by default (limit 1 MiB, cap 10 MiB); `outputPath` saves up to 10 MiB to the default `zebrunner-artifacts/` temp folder or folders in `ZEBRUNNER_ARTIFACT_DIRS`; larger files are refused before any bytes are downloaded. Optional `redact` (emails and password-node values) is **off by default**. Credentials are never logged or returned; the API version path is defined in one place (`/api/public/v1`).
+- **Artifact-aware failure analysis** (`src/utils/artifact-evidence.ts`):
+  - `adv_analyze_test_failure` lists artifacts, reads the failure page source and adds signals (crash/ANR dialog, permission dialog, keyboard, loading indicator, toast, locator present/missing). Signals refine the classification (for example Locator Issue → Timing Issue when the locator is in the page source), appear in the Jira format, and are compared with the last passed run in `compareWithLastPassed`. New inputs: `redactPageSource`. Defaults: `includeArtifacts: true`, `includePageSource: true`.
+  - `adv_detailed_analyze_launch_failures` gains `includeArtifacts` (default `true`), `includePageSource` (default `false`), `pageSourceMaxTests` (default 10) and `redactPageSource`; signals are shown per test and per similar-failure group; page sources share one per-call download budget (`ARTIFACT_EVIDENCE_MAX_FILES`).
+  - `adv_analyze_test_execution_video` gains an "Artifact evidence" section (`includeArtifactEvidence`, `includePageSource`, both default `true`) and feeds crash/permission/locator signals into the bug-vs-test-issue prediction.
+- **Opt-in artifact summaries** (default off, no downloads): `compactArtifacts` on `adv_get_launch_details`, `includeArtifacts` on `adv_get_launch_test_summary`, `include_artifacts` on `adv_find_flaky_tests` and `adv_get_bug_failure_info`. A steering hint points to `includePageSource` after launch analysis.
+- **Self-check safety net** — `npm run self-check` (offline) and `npm run self-check:live`: tool-contract compatibility against the 9.4.4 baseline, golden-output tests for analysis tools, parser-contract and failure-isolation tests, version-consistency and doc-count tests, secret-leak test, verify-rename and smoke. Wired into `npm run release`.
+
+### Fixed
+
+- **`adv_download_test_screenshot`** no longer fails on non-image files such as `failure_page_source_*.xml`; non-image text is returned inline; binary content is saved to the default artifact folder (or to `outputPath` when given). **`adv_analyze_screenshot`** refuses non-image artifacts with a pointer to `adv_download_artifact` and accepts an optional `artifactUuid`.
+- Public API gap fixes found by comparing `api-docs_261111.json` with the implementation: `AZURE_DEVOPS` accepted as issue type in test run results; `ZebrunnerApiClient.getTestCaseById` unwraps `{ data }`; `getTestSuite` uses `GET /test-suites/{id}` directly (falls back to the cached list); `testConnection` uses `maxPageSize` (the real query parameter).
+
+### Security
+
+- **Artifact storage hardening** (`src/utils/secure-temp.ts`): saved artifacts and screenshots are written as new `0600` files in private `0700` folders; a symlinked or foreign-owned default folder is refused; existing files and symlinks are never overwritten or followed. Files in the default temp folders (`zebrunner-artifacts/`, `mcp-zebrunner/screenshots/`) are deleted after `ZEBRUNNER_ARTIFACT_TTL_MINUTES` (default 60, `0` disables); folders in `ZEBRUNNER_ARTIFACT_DIRS` are never cleaned. Default file names get a short uuid prefix.
+- **HTTP mode saves no artifacts or screenshots to disk** by default (files would land on the shared server host): text is returned inline, screenshots are returned inline as base64 (up to 10 MiB), and `outputPath` is refused unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`.
+- **`adv_download_test_screenshot`**: a non-image fallback (e.g. page-source XML) is now returned inline instead of being saved; `outputPath` is checked against the allow-list and actually written (previously it was reported but not written). In HTTP mode the screenshot is returned as base64 by default (previously only a server-side `localPath` was returned, which remote clients could not read); `returnBase64` still works as before in STDIO mode.
+- Video download and frame extraction folders are unchanged; they still write to the server's temp folder in every mode.
+
+### Changed
+
+- Milestones stay read-only (`adv_get_project_milestones`); creating milestones and assigning launches is documented as official-MCP-only in `docs/API_COVERAGE.md` and the `zebrunner://mcp-routing` resource.
+- With artifact flags off (or tests without artifacts), analysis output is byte-for-byte the 9.4.4 output (golden tests). With defaults, the detailed single-test format adds one explicit "No artifacts attached to this test." line when a test has none.
+
+### Notes
+
+- Inventory: **79** `adv_*` tools in `tools.json` (**73** inline registrations + **6** handler-module tools); **22** MCP prompts; **15** MCP resources.
+- Out of scope: session artifacts (video and session logs), runtime self-check at server startup.
+- Package version **9.4.5** (`package.json`, `package-lock.json`, `server.json`, MCP catalogs).
+
+---
+## v9.4.4 — Test run metadata agent UX
+
+### Changed
+
+- **Tool descriptions** — removed `(Beta)` labels from mutation, launch-mutation, and `adv_generate_report` registrations and from `TOOLS_CATALOG.md` / `tools.json` (GA wording; preview/confirm flows unchanged).
+- **`adv_manage_test_run`** — skip GET `/environments` when `environment` is `{ id }` only; surface a preview warning when catalog load fails.
+- **Test run settings tools** — `resolvePublicApiProjectKey()` (alias map, same as `resolveProjectId`) replaces `length > 3` heuristic for environments / result statuses / configuration groups.
+- **Jira automation plan** — `filterCasesForJiraPlan` relies on prior `enrichCasesWithAutomationCatalog` (removed redundant `catalogNormToId` fallback).
+- **Steering hints** (`src/helpers/steering.ts`) — after `manage_test_run` create/update and `import_launch_results`, agents get pointers to `adv_get_test_run_environments` / `adv_get_test_run_configuration_groups` and a note that import does not set environment or Build/Platform.
+- **`adv_manage_test_run`** — registered tool description adds create example with `environment` + `configurations`; catalog + `tools.json` + regenerated **tool-intel-bundle** expanded for discovery and Public API contract.
+- **Dual-MCP routing** (`buildMcpRoutingContent`) — `test_run_metadata` section: Advanced vs official env discovery, wire format, import limitation.
+
+### Notes
+
+- No Public API behavior change from v9.4.3; documentation and in-chat guidance only.
+- Package version **9.4.4** (`package.json`, `server.json`, MCP catalogs).
+
+---
+
+## v9.4.3 — Jira automation plan tool
+
+### Added
+
+- **`adv_get_test_run_environments`** — list project environments (`GET /environments`) for test run create/update; pairs with `adv_manage_test_run` Public API `{ name }` / `{ id }` contract.
+- **`adv_prepare_jira_automation_plan`** — read-only Zebrunner-side plan for Jira parent tasks + per-case subtasks from a suite URL or `project_key` + `suite_id`. Handles top-level sub-suite grouping, dynamic automation-state intake (`Not Automated` / `To be automated`), denylist for **Automated** and **Manual Only** unless `include_automated_or_manual_only: true`, Analytics title/suite split, and `caseId` links (never key-based URLs). Output formats: `json` (default), `compact`, `dto`, `string`, `markdown`.
+- **`jiraAutomationPlan`** block in `zebrunner-config.json` — `targetProject` (default **QAS**), optional `platformByProjectKey`, `componentByPlatform`, `analyticsComponentByPlatform`, `analyticsTagMatch`.
+- **Eval** — `jira_plan.*` prompts (v9.4.3) in `tests/eval/eval-jira-automation-plan-tools.ts`.
+- **`/jira-automation-plan` MCP prompt** — Zebrunner plan via `adv_prepare_jira_automation_plan`, Jira dedup/create via Atlassian MCP with preview/approval gate.
+- **Skill template** — [docs/skills/zebrunner-jira-automation-plan-SKILL.md](docs/skills/zebrunner-jira-automation-plan-SKILL.md) (copy into `.cursor/skills/`).
+
+### Fixed
+
+- **`adv_manage_test_run`** — `environment` on create/update sends Public API `{ name }` or `{ id }` (not `environment.key`). Legacy `{ key }` input is resolved against `GET /environments` (case-insensitive) when possible, then sent as canonical `{ name }`.
+- **`skip_errors`** on `adv_manage_test_run` — parameter description aligned with Zebrunner default (**false**).
+
+### Changed
+
+- **MCP resource** `project_environments` — `zebrunner://projects/{project_key}/environments` (Public API catalog for test runs).
+- **`tests/api-verify.sh`** — P6c/P10b/P11 environment and configuration probes; P10b skips when project has zero configuration groups; build substring informational only; P11b logs sample `environment.name`.
+- **`TOOLS_CATALOG.md`** — `adv_manage_test_run` `environment` parameter (`{id}` / `{name}`; legacy `{key}`); `skip_errors` default **false** on manage_test_run.
+
+### Notes
+
+- Does **not** call Jira; dedup/create stays in the agent + Atlassian MCP.
+- Configure `jiraAutomationPlan.platformByProjectKey` per Zebrunner project key for Jira platform labels, or rely on reverse `projectAliases` (e.g. alias `ios` → project key → **iOS** platform label) when overrides are omitted.
+- Default intake automation states are resolved **per project** via the same catalog as **`adv_get_automation_states`** (state **IDs are not global** across projects).
+- Inventory: **76** `adv_*` tools in `tools.json`; **22** MCP prompts; **15** MCP resources.
+- Docs aligned to that inventory: [docs/EVALUATION_FRAMEWORK.md](docs/EVALUATION_FRAMEWORK.md), [docs/EXECUTIVE_SUMMARY.md](docs/EXECUTIVE_SUMMARY.md), [docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md) (`adv_about_mcp_tools`), [docs/OFFICIAL_MCP_PARITY.md](docs/OFFICIAL_MCP_PARITY.md), [docs/API_COVERAGE.md](docs/API_COVERAGE.md).
+- **Test run environment:** use exact names from `GET /environments` for the project (e.g. `PRODUCTION` on MFP). UI Build/Platform badges still require `configurations` on the run.
+
+---
+
+## v9.4.2 — Pagination & suite-scope parity
+
+### Added
+
+- **`include_sub_suites`** on `adv_get_test_cases_advanced` (default `false`) — subtree scope aligned with `adv_get_test_cases_by_suite_smart` when `true`.
+- **`src/utils/suite-scope-filter.ts`** — shared subtree ids, batched `testSuite.id IN` fetch/count, numeric `page` warnings helper.
+- **Eval** — `pagination.count_only_automation`, `pagination.suite_scope_smart`, `pagination.advanced_subtree` (L1/L2).
+- **Audit** — `advanced_subtree_vs_suite_smart` scenario in `tests/mcp-pagination-audit.ts`.
+
+### Fixed
+
+- **`adv_get_test_case_by_filter` + `field_path` + `get_all`** — returns all matches (1MB cap only), not silent `max_page_size` slice.
+- **`adv_get_test_cases_advanced`** — batched suite IN for large scopes (listing + `count_only` + `field_path`); `root_suite_id` vs `suite_id`+`include_sub_suites` documented in tool schema.
+- **`buildRQLFilter`** — **behavior change:** caller `options.filter` is AND-composed with automation/date/exclude clauses instead of replacing them. Integrations that passed a custom filter intending to override exclusions (e.g. include deprecated cases) must adjust predicates explicitly.
+- **Numeric `page`** — warning in response text (`page_token` required); applies to `_advanced` and `_by_suite_smart`.
+
+### Notes
+
+- Agents: prefer **`count_only` + `page_token`** over bulk `get_all` (API-first; see `docs/PUBLIC_API_PAGINATION.md`).
+
+---
+
+## v9.4.1 — TCM history pagination + distribution field resolution
+
+### Added
+
+- **`adv_build_field_history_index`** — Option 1 local history index at `~/.mcp-zebrunner/history-index/`; chunked build + CLI `npm run history-index:build -- <project_key>`.
+- **`index_mode`** on `adv_find_field_history_changes` — `auto` (default) queries index when complete; `scan` = live API; `index` = require index.
+
+### Fixed
+
+- **`history_limit: 100` → empty `history: []`** — TCM `/changes` rejects `maxPageSize=100`; `getTestCaseChanges()` now paginates at **20/page** with `pageToken`. Tool schema still accepts 1–100.
+- **`system_field: CASE_STATUS` distribution widget HTTP 500** — on custom-layout tenants where “Case Status” is a CUSTOM field, MCP resolves to `customFieldId` (same pattern as `MANUAL_ONLY`).
+- **`npm run test:api`** — R19 restores `$_BODY` after R19b/R19c probes; `TCM-DIST-CASE-STATUS` uses layout-resolved field id; `TCM-DIST-SYSTEM-MANUAL` documents expected raw-widget 500 on CUSTOM Manual Only.
+
+---
+
+## v9.4.0 — Field history search tool
+
+### Added
+
+- **`adv_find_field_history_changes`** — scan TCM audit history for field transitions (e.g. Manual Only Yes→No in date range). Internal pagination; returns `{ matches[], casesScanned, matchCount }` without full case payloads. Field aliases match distribution-by-field naming.
+- **Pagination audit extensions** — `P4-AUTOMATION` (NA+TBA token walks) in `tests/api-verify.sh`; automation/history/fields scenarios in `tests/mcp-pagination-audit.ts` (optional `ZEBRUNNER_AUDIT_TC_KEY` for H8 probe).
+
+---
+
+## v9.3.2 — Change history fixes (H8)
+
+### Fixed
+
+- **`LAYOUT_UPDATE` audit rows dropped** — TCM change history on custom-layout tenants stores Manual Only / automation state updates as `LAYOUT_UPDATE`. Parser now includes them (fixes empty `history: []` when API has data).
+- **`adv_get_test_case_by_key` + `include_history`** — uses `mergeTestCaseProjectionFields` so `history` is not stripped when `detail: summary` or explicit `fields` are set; re-attaches `history` on projected output.
+- **Custom field audit values** — better Yes/No / nested value resolution in history `changes[]` (`customField.manualOnly`, etc.).
+- **TCM `/changes` payload shapes** — `extractChangeHistoryItems` handles nested `data.items`, `content`, etc.
+
+### Notes
+
+- Default `history_filter: steps_only` still hides custom-field-only rows; use `history_filter: all` for Manual Only transition queries.
+
+---
+
+## v9.3.1 — TCM pagination correctness and honest bulk metadata
+
+### Fixed
+
+- **`getAllTestCases()` token loop** — Public API ignores numeric `page`; the old loop re-fetched page 1 and returned partial sets (e.g. subtree export 416 vs 494). New shared `fetchAllTestCasePages` advances `pageToken` on every request.
+- **`adv_get_test_cases_by_suite_smart` (`get_all: true`)** — Routes through fixed pagination; paginated mode uses `page_token` instead of deprecated `page`.
+- **`adv_get_test_cases_advanced` (`root_suite_id`)** — Scopes via RQL `testSuite.id IN [descendants]` instead of non-functional Public API `rootSuiteId` param (was returning full project ~4275 instead of subtree ~494). Response includes `behavior_change_note` explaining the intentional count change.
+- **`adv_get_all_tcm_test_cases_by_project`** — RQL status filters (`exclude_deprecated`, etc.) now sent on **every** page, not only page 1.
+- **`adv_get_test_case_distribution_by_field`** — `system_field: MANUAL_ONLY` resolves to `customFieldId` on projects where “Manual Only” is a custom layout field (fixes widget HTTP 500 on custom-layout tenants).
+
+### Added
+
+- **`page_token`** on `adv_get_test_cases_advanced` and `adv_get_test_cases_by_suite_smart` (paginated mode); numeric **`page` deprecated** with warning.
+- Response metadata: **`fetched_count`**, **`returned_count`**, **`truncation_reason`**, **`next_page_token`** where applicable — distinguishes incomplete fetch vs MCP ~900 KB response cap.
+- **`mergeTestCaseProjectionFields`** — auto-includes `history` / `rootSuiteId` when `include_history` / `include_root_suite` flags are set; warns on unknown `fields` keys.
+- Investigation + regression: `docs/PUBLIC_API_PAGINATION.md`, `npm run test:api:pagination`, `npm run test:mcp-pagination-audit`.
+
+### Notes
+
+- **Intentional behavior change:** `adv_get_test_cases_advanced` with `root_suite_id` returns the correct subtree count, not the full project. Matches `adv_get_test_cases_by_suite_smart` and tool documentation.
+- **`count_only` / token-walking handlers** unchanged where they were already correct (e.g. automation_state).
+
+---
+
+## v9.3.0 — Multi-PR and period test impact
+
+### Added
+
+- **`change_batches[]`** on `adv_analyze_test_impact` — merge up to 20 PR/change contexts in one retrieval pass; regression rows include `sources`; multi-batch score boost.
+- **`/test-impact-period`** MCP prompt — client lists PRs in a date window (`gh` / GitHub MCP), builds batches, single tool call.
+- Extended **`/test-impact`** — `pr_urls` arg, GitHub MCP resolver path, `change_batches` guidance for multiple PRs.
+- Eval: `test_impact.multi_pr_urls`, `test_impact.period_merged` (10 test-impact routing prompts total).
+
+### Notes
+
+- Additive — omit `change_batches` for v9.2.8 single-context behavior.
+- Zebrunner MCP still does not fetch GitHub URLs or run git.
+
+---
+
+## v9.2.9 — Tool intel bundle fix
+
+### Fixed
+
+- **`adv_about_mcp_tools`** reported `Total tools: 0` in **npm** and **Docker** installs because `tools.json` / `TOOLS_CATALOG.md` were not shipped. Published builds now embed `tool-intel-bundle.json` in `dist/` with filesystem-first fallback for git-clone dev.
+
+### Added
+
+- `npm run generate:tool-intel-bundle` — regenerates bundle from catalog sources at build time.
+- Design doc: [TEST_IMPACT_PR_PERIOD_DESIGN.md](docs/TEST_IMPACT_PR_PERIOD_DESIGN.md) — multi-PR / period test impact (gh, GitHub MCP, pasted URLs).
+
+### Notes
+
+- No breaking changes — live tool registration, `adv_analyze_test_impact`, and `/test-impact` unchanged.
+- `TOOL_INTEL_FORCE_BUNDLE=1` forces bundle path (tests / npm layout simulation).
+
+---
+
+## v9.2.8 — Test Impact Analysis
+
+### Added
+
+- **`adv_analyze_test_impact`**: bounded test impact analysis from compact semantic change context (features, behaviors, symbols, keywords). Returns hybrid output — regression by theme (automated/manual, confidence) + potential coverage gaps (with **suggestedTestCase** drafts) + optional smoke-suite recommendations.
+- **`/test-impact`** MCP prompt with optional `pr_url`, `project`, and `repository_slug` args; instructs client-side `gh pr view` / git diff before calling the tool.
+- **Test-case URL input**: paste full Zebrunner URLs (`?caseId=`, `?caseKey=`, path form) into get/batch/create/update/validate/improve/coverage tools — shared parser in `zebrunner-test-case-ref.ts`; host mismatch warns only.
+- Optional config keys: `repositoryProjectMap`, `testImpactSmokeSuites`, `testImpactInfraKeywords` (instance-local `zebrunner-config.json`).
+- Docs: [TEST_IMPACT_WORKFLOW.md](docs/TEST_IMPACT_WORKFLOW.md), [skill template](docs/skills/zebrunner-test-impact-SKILL.md).
+- Eval: 8 new `test_impact.*` routing prompts; 5 new test-case URL prompts; `npm run test:eval:test-impact`.
+
+### Notes
+
+- Additive only — existing tools and prompts unchanged.
+- Does not run git/GitHub inside MCP; does not invent automation class/method mappings.
+
+---
+
+## v9.2.8 — Test Impact Analysis
+
+### Added
+
+- **`adv_analyze_test_impact`**: bounded test impact analysis from compact semantic change context (features, behaviors, symbols, keywords). Returns hybrid output — regression by theme (automated/manual, confidence) + potential coverage gaps (with **suggestedTestCase** drafts) + optional smoke-suite recommendations.
+- **`/test-impact`** MCP prompt with optional `pr_url`, `project`, and `repository_slug` args; instructs client-side `gh pr view` / git diff before calling the tool.
+- **Test-case URL input**: paste full Zebrunner URLs (`?caseId=`, `?caseKey=`, path form) into get/batch/create/update/validate/improve/coverage tools — shared parser in `zebrunner-test-case-ref.ts`; host mismatch warns only.
+- Optional config keys: `repositoryProjectMap`, `testImpactSmokeSuites`, `testImpactInfraKeywords` (instance-local `zebrunner-config.json`).
+- Docs: [TEST_IMPACT_WORKFLOW.md](docs/TEST_IMPACT_WORKFLOW.md), [skill template](docs/skills/zebrunner-test-impact-SKILL.md).
+- Eval: 8 new `test_impact.*` routing prompts; 5 new test-case URL prompts; `npm run test:eval:test-impact`.
+
+### Notes
+
+- Additive only — existing tools and prompts unchanged.
+- Does not run git/GitHub inside MCP; does not invent automation class/method mappings.
+
+---
+
+## v9.2.7 — Scaffold Test Case wizard
+
+### Added
+
+- `adv_scaffold_test_case`: a guided, best-practice wizard to author a new test case. Uses native form elicitation on clients that support it (e.g. Claude Code, Cursor) and falls back to a conversational questionnaire on clients that do not (e.g. Claude Desktop).
+- Automatic warn-only similarity check against the target + root suite (reuses the duplicate-analyzer step/title similarity); offers to reuse the closest match via `source_case_key`. Never blocks.
+- Advisory rules-based quality pre-check that validates the in-memory draft **before** creation (same rules as `adv_validate_test_case`); findings are surfaced in the confirmation but never block. The conversational fallback mirrors it with an equivalent checklist and always finishes with `review: true`, giving cross-client parity for quality feedback.
+- Test case language selection in the wizard (Gherkin vs Plain steps), defaulting to **Gherkin** (Given/When/Then, one Zebrunner step per line). Scoped to the wizard only; `adv_create_test_case` and other tools continue to use plain steps.
+- `adv_create_test_case_wizard`: a dev-friendly alias of `adv_scaffold_test_case` (same handler).
+- `scaffold-test-case` and `create-test-case-wizard` prompts (new "Authoring" category) as discoverable launchers for the wizard.
+- Configurable `projectAliases` in `zebrunner-config.json` (see `.env.example` for `web` / `android` / `ios` / `api` → project key pattern).
+- Eval routing coverage in [`tests/eval/eval-authoring-tools.ts`](tests/eval/eval-authoring-tools.ts) (**12 prompts**; catalog **204**) for wizard selection, **alias routing** (`features`, `android`, …), suite-id skip paths, and `tool_confusion` negatives.
+- Unit coverage in [`tests/unit/scaffold-test-case.test.ts`](tests/unit/scaffold-test-case.test.ts) for Gherkin/plain step parsing, project alias picker, and **suite picker** helpers (Latest/recent/search).
+
+### Changed
+
+- Form 0 suite selection: named picker (Latest available + recent suites + search) replaces raw numeric id prompt when `test_suite_id` is omitted; numeric fallback preserved on API failure.
+- Created cases are always forced to `draft=true`; the existing `adv_create_test_case` handler is unchanged. The wizard has no defapmult project — it is always chosen explicitly.
+
+---
+
+## v9.2.6 — Dependency security and detailed statuses
+
+### Added
+
+- Opt-in, source-aware `includeDetailedStatuses` counters for reporting analysis.
+- Generated image/video compatibility tests and mocked OpenAI/Anthropic request tests.
+- Explicit Node `^22 || ^24` runtime contract with Node 22 declarations.
+- Detailed-status coverage across every test layer: api-verify `R6b` (launch buckets) and `R9` (per-test `passedManually` / `knownIssue`), MCP boundary tests in [`tests/e2e/detailed-statuses.test.ts`](tests/e2e/detailed-statuses.test.ts), and cloud-gated eval prompts `get_launch_test_summary.detailed_statuses`, `get_launch_test_summary.manual_known_union`, `get_launch_details.detailed_statuses`.
+- Eval prompts can assert argument values (`expectedArgValues`), not just argument keys.
+
+### Changed
+
+- Updated MCP SDK v1, HTTP/image/LLM SDKs, TypeScript, and supporting dependencies.
+- Existing totals, pass rates, charts, rerun eligibility, transport, and session behavior remain unchanged by default.
+
+### Security
+
+- `npm audit` and `npm audit --omit=dev` report zero vulnerabilities after resolving all eight baseline vulnerable package entries.
+
+### Docs
+
+- [docs/releases/v9.2.6.md](docs/releases/v9.2.6.md)
+
+---
+
+## v9.2.5 — Test authoring trend (template 7)
+
+### Added
+
+- **`adv_get_test_authoring_trend`** — TAM template 7 (`CREATED_AT` / `AMOUNT`); [`src/handlers/widget-authoring-trend-tool.ts`](src/handlers/widget-authoring-trend-tool.ts)
+- **`parseAuthoringTrendRows`** / **`sumAuthoringAmounts`** in `widget-response-parsers.ts`
+- Eval: `widget.tpl7.authoring_trend`, `hub.authoring.trend`; api-verify `HUB-AUTHOR` parity line
+
+### Changed
+
+- Tool count **68 → 69**; **22/22** dashboard widgets MCP-covered
+
+### Docs
+
+- [docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md) §18 — all 22 widgets + verify commands
+- [docs/releases/v9.2.5.md](docs/releases/v9.2.5.md) — release draft
+- Archived planning: [docs/archive/](docs/archive/)
+
+---
+
+## v9.2.4 — Widget hub tools + pass-rate view extension
+
+### Added
+
+- **`adv_get_tcm_case_analytics`** — TCM widgets 37777–37779 (`net_change`, `created_by_user`, `updated_by_user`)
+- **`adv_get_failure_analytics`** — templates 40112, 55991, 57086
+- **`adv_get_execution_analytics`** — templates 1, 131, 57085, 16
+- **`src/handlers/widget-hub-tools.ts`**, **`src/utils/widget-pass-rate-views.ts`**
+
+### Changed
+
+- **`adv_get_platform_results_by_period`** — optional `view` (`pie`|`line`|`bar`|`calendar`|`pie_line`|`summary`), `group_by`, `grouping_period`, `passed_value_threshold`; auto-selects templateId (default `pie` → 8, unchanged)
+- Tool count **65 → 68**; eval widget prompts route to hub tools where applicable
+- **Docs** — [docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md) §18 rewritten for all 22 widgets; hub tool sections in §2–§3; [TOOLS_CATALOG.md](TOOLS_CATALOG.md) pass-rate views + hub examples
+
+### Deferred (v9.2.5)
+
+- **`adv_get_test_authoring_trend`** — TAM template 7
+
+---
+
+## v9.2.3 — TCM distribution widget + widget platform verification
+
+### Added
+
+- **`adv_get_test_case_distribution_by_field`** — TCM widget 37780 (`test-cases-distribution-by-field`); field/suite resolution, pie chart output.
+- **`src/utils/tcm-widget-field.ts`**, **`src/utils/tcm-widget-client.ts`**, **`src/utils/widget-response-parsers.ts`**
+- **`ZebrunnerReportingClient`** — `getWidgetTemplates`, `getTcmWidgetContent`, `getTestCaseDistributionByField`
+- **API verification** — WT-* catalog checks; W-TPL* smokes (22/22 TAM+TCM); TCM-DIST-*; `--widget-catalog-audit` flag
+- **Unit tests** — `tcm-widget-field`, `tcm-widget-client`, `widget-response-parsers`; fixtures under `tests/fixtures/widgets/`
+- **Eval** — distribution routing prompts + pass_rate/bugs regression prompts (`tests/eval/eval-prompts.ts`)
+- **Backlog doc (archived)** — [docs/archive/TCM_TAM_WIDGET_BACKLOG.md](docs/archive/TCM_TAM_WIDGET_BACKLOG.md)
+
+### Changed
+
+- Tool count **64 → 65** (`tools.json`, registry coverage tests, TOOLS_CATALOG)
+
+### Deferred (v9.2.4+)
+
+- Hub tools and `adv_get_platform_results_by_period` view/group_by extension — see [docs/archive/TCM_TAM_WIDGET_BACKLOG.md](docs/archive/TCM_TAM_WIDGET_BACKLOG.md)
+
+---
+
+## v9.2.2 — Widget period modes (ABSOLUTE / DYNAMIC)
+
+### Added
+
+- **`src/utils/widget-period.ts`** — preset, absolute, and dynamic widget SQL period resolution; structured `period_dynamic_*` fields + raw expression escape hatch.
+- **Tier A widget tools** — `adv_get_platform_results_by_period`, `adv_get_top_bugs`, `adv_get_bug_review`, `adv_get_bug_failure_info` accept `period_mode`, absolute dates, and dynamic expressions.
+- **`adv_generate_report`** — `widget_period_*` fields for pass_rate/bugs widget legs only (flaky/runtime unchanged).
+- **API verification** — `tests/api-verify.sh` W-ABS, W-DYN, W-DYN-QUARTER, W-DYN-WEEK, W-DYN-LONG, W-PRESET, W-TPL3.
+- **Unit tests** — `tests/unit/widget-period.test.ts`; GROUP_FIELD + negative-count clamp in `parseWidgetStatusCounts`.
+
+### Changed
+
+- `buildParamsConfig`, `buildBugReviewParamsConfig`, `buildFailureWidgetParamsConfig` in `src/utils/widget-sql.ts`.
+- `zebrunner://periods` resource documents three period modes.
+
+### Backward compatibility
+
+- Default `period_mode: preset`; existing `period` enum defaults unchanged.
+- Preset-only callers produce identical widget `paramsConfig` (no new required fields).
+
+---
+
+## v9.2.1 — LLM-visible metrics + compact expansion
+
+> **Metrics guide:** [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md#observing-metrics-in-the-llm)
+
+### Highlights
+
+- **Session metrics breakdown** — `adv_about_mcp_tools` `mode=metrics` includes per-tool **format + detail** table; optional `metrics_reset`.
+- **Per-call `_mcp_metrics` footer** — opt-in via `include_call_metrics: true` on any tool or `MCP_INLINE_METRICS=true` server env.
+- **`format: compact` Tier 1** — 11 additional TCM data-family bulk reads (`adv_get_test_cases_advanced`, `adv_get_root_suites`, etc.).
+- **`format: compact` Tier 2** — 7 reporting/public-API tools (`adv_get_platform_results_by_period`, `adv_list_test_runs`, etc.).
+
+### Added
+
+- `getBreakdownMarkdown()` / `getFullMetricsMarkdown()` in `src/utils/tool-metrics.ts`.
+- `src/utils/response-metrics.ts` — footer builder and `include_call_metrics` stripping.
+- `include_call_metrics` injected on all tool schemas via `registerTool` wrapper (`src/utils/tool-schema-helpers.ts`).
+- Env flag `MCP_INLINE_METRICS` (default off).
+- **`MCP_MAX_RESULTS`** env — overrides `max_results` zod default on bulk tools (5000 / 500); explicit tool arg wins.
+- **`src/utils/bulk-truncation.ts`** — format-agnostic byte budgeting for fair compact truncation.
+- Per-call footer fields **`rowsReturned`**, **`wasTruncated`**, **`bytesPerRow`** when bulk handlers attach `_mcpBulkMetrics`.
+
+### Changed
+
+- stderr `[telemetry]` lines include `format` and `detail` dimensions.
+- `zebrunner://formats` `raw_formatted` family documents 9 tools with `compact`; `data` family count corrected to 21 tools.
+- `/session-metrics` prompt documents breakdown, reset, and per-call footer.
+- Eval cloud suite expanded to **76** prompts (34 flaky local-Ollama cases moved from default suite).
+
+### Fixed
+
+- **`adv_get_test_cases_by_automation_state`** — single-page path now honors `format=compact` / `dto` via `FormatProcessor` (was always pretty JSON).
+- **Bulk truncation safety net** — seven TCM bulk tools use **fair row cap** for `format=compact` (wrapper object + same byte budget as json); **json truncated path unchanged** (bare array slice).
+- **MCP compact > json paradox** — compact no longer returns more rows than json under the ~900 KB safety net when comparing the same `max_results`.
+- **`include_call_metrics`** — injected on schema-less tools (e.g. `adv_test_reporting_connection`) via global `registerTool` wrapper.
+- **`adv_get_top_bugs`** — removed unreachable duplicate compact branches after early raw-widget return.
+
+### Upgrade checklist
+
+1. Pull / install `mcp-zebrunner@9.2.1` (npm, Docker, or `dist/` build).
+2. **No breaking changes** — defaults unchanged from v9.2.0 / v9.1.x.
+3. Optional: enable per-call metrics with `include_call_metrics: true` or `MCP_INLINE_METRICS=true`.
+4. Run `npm run test:eval:cloud` before release if you changed compact/metrics behavior.
+
+### Documentation
+
+- [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md) — v9.2.0 vs v9.2.1 compact matrix, truncation note, metrics footer.
+- [docs/EVALUATION_FRAMEWORK.md](docs/EVALUATION_FRAMEWORK.md) — 69 tools at v9.2.1 (inventory **75** as of v9.4.3); default/cloud eval suites (~40 / ~149 prompts).
+- [TOOLS_CATALOG.md](TOOLS_CATALOG.md) — `adv_about_mcp_tools` metrics/routing params.
+- [docs/releases/v9.2.1.md](docs/releases/v9.2.1.md) — local GitHub release draft (gitignored).
+
+---
+
+## v9.2.0 — Token/cost optimization (opt-in)
+
+> Re-implements selected ideas from PR #84 on master without flipping defaults.  
+> **Compact mode guide:** [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md)
+
+### Highlights
+
+- **`format: compact`** — minified JSON on TCM reads and launch listings (~15–25% smaller than pretty `json`).
+- **`detail: summary`** — bulk lists return id/key/title/priority/automationState/webUrl; fetch full bodies with `adv_get_test_case_by_key` before mutations.
+- **`adv_batch_get_test_cases`** — up to 50 keys/call, partial success (`notFound[]`), defaults `detail=summary` + `format=compact`.
+- **`adv_generate_report` `inline: false`** — write HTML/PNG to disk (`<tmpdir>/zebrunner-reports/` or `output_dir`).
+- **Defaults unchanged** — `format=json`, `detail=full`, `max_results=5000`, suite-smart `get_all=true`, reports `inline=true`.
+
+### Added
+
+- **`adv_batch_get_test_cases`** — Fetch up to 50 keys in one call with partial success (`notFound[]`), concurrency cap, default `detail=summary` + `format=compact`.
+- **`format: compact`** — Minified JSON on TCM read tools (`json` stays pretty-printed default).
+- **`detail` / `fields` projection** — Opt-in on `adv_list_test_suites`, `adv_get_test_case_by_key`, `adv_get_test_cases_by_suite_smart`, `adv_get_all_tcm_test_cases_by_project` (`include_root_suite` flag on bulk dump).
+- **`adv_generate_report` `inline` flag** — Default `true`; `inline=false` writes HTML/PNG to `<tmpdir>/zebrunner-reports/` (or `output_dir`).
+- **Launch listing `format: compact`** — Minified JSON on `adv_get_all_launches_for_project` / `adv_get_all_launches_with_filter`.
+- **Env flags (off by default):** `MCP_COMPACT_DEFAULTS`, `MCP_SUMMARY_DEFAULTS` — wired for future default flips after eval.
+- **Eval cloud suite** — `npm run test:eval:cloud` (41 tricky prompts at release; expanded to 55 in v9.2.1); `EVAL_SUITE=default|cloud|all`.
+- **Docs:** [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md).
+
+### Changed
+
+- **Duplicate analysis JSON caps** — `format=json|dto` caps clusters to top 20, replaces `steps` with `stepCount`, matrix opt-in.
+- **Soft response-size notices** — ~800 KB `_notice` on large bulk reads suggesting `detail=summary`, `count_only`, or lower `max_results`.
+- **stderr telemetry** — `[telemetry] tool=… responseBytes=… approxTokens=…` per tool call.
+- **`adv_*` canonical naming** — public docs, `tools.json`, resources, prompts; legacy short names deprecated (`ZEBRUNNER_REGISTER_LEGACY_ALIASES=true`).
+- **Eval config** — cloud API keys win over `EVAL_API_KEY=ollama`; Ollama model names ignored for `EVAL_PROVIDER=anthropic`.
+- Version **9.2.0** — **64 tools**, 14 resources, 17 prompts.
+
+### Intentionally unchanged (until eval)
+
+- `format` default remains `json`; `max_results` remains 5000; `get_all` remains `true` on suite smart; `adv_generate_report` inline default `true`.
+- No tool merges/deprecations (`adv_get_all_tcm_test_cases_with_root_suite_id`, `adv_get_test_cases_advanced`).
+
+### Upgrade checklist
+
+1. Pull / install `mcp-zebrunner@9.2.0` (npm, Docker, or `dist/` build).
+2. **No breaking changes** if you do nothing — defaults match v9.1.x.
+3. Teach assistants the compact workflow — [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md).
+4. Use `adv_*` tool names when both official and Advanced MCP are connected.
+5. Optional: `EVAL_PROVIDER=anthropic npm run test:eval:cloud` before enabling `MCP_COMPACT_DEFAULTS` / `MCP_SUMMARY_DEFAULTS`.
+
+### Compact mode (quick examples)
+
+```text
+# Shortlist → full body
+adv_get_all_tcm_test_cases_by_project { project_key, detail: "summary", format: "compact" }
+adv_get_test_case_by_key { case_key }   # full steps before mutate
+
+# Batch keys
+adv_batch_get_test_cases { project_key, case_keys: ["MCP-1","MCP-2"], detail: "summary", format: "compact" }
+
+# Large dashboard off-chat
+adv_generate_report { report_types: ["executive_dashboard"], projects: [project_key], inline: false }
+```
+
+### Documentation
+
+- [docs/TOKEN_EFFICIENCY.md](docs/TOKEN_EFFICIENCY.md) — compact/summary/batch workflow and tool matrix.
+- [README.md](README.md) — token-efficient reads section + link to guide.
+- [TOOLS_CATALOG.md](TOOLS_CATALOG.md) — `adv_batch_get_test_cases`, compact/detail params.
+- [docs/EVALUATION_FRAMEWORK.md](docs/EVALUATION_FRAMEWORK.md) — cloud eval suite, token-efficient prompts.
+- [docs/RESOURCES_AND_PROMPTS.md](docs/RESOURCES_AND_PROMPTS.md) — `zebrunner://formats` (`compact` in data family).
+
+> Extended GitHub release draft: maintain locally under `docs/releases/` (gitignored).
+
+---
+
+## v9.1.0 — Launch mutations (rerun failures + Build now)
+
+> Full release notes: [GitHub Release v9.1.0](https://github.com/maksimsarychau/mcp-zebrunner/releases/tag/v9.1.0)
+
+### Added — Tools
+
+- **adv_rerun_launch_failures** — Rerun failed/aborted tests for one or many launches (single/batch, preview/confirm). IAM: `reporting:test-runs:rerun`.
+- **adv_start_launch** — Trigger CI **Build Now** via Reporting API `job/parameters` + `job:build` (**Jenkins integration only**; not Launch Launchers); template resolution by `launch_id`, name query, or `suite_path`.
+- **adv_get_launch_details** — Optional `includeJobParameters` for Jenkins Build Now job discovery from a prior launch.
+
+### Added — MCP Prompts (17 total, +2)
+
+- **`/relaunch-regression-failures`** — Discover failed launches (milestone/build or rolling last 7 days), apply `relaunchFailures` exclusions, batch-rerun via `adv_rerun_launch_failures` with preview/confirm.
+- **`/feature-scoped-launch`** — Feature keyword → test discovery → `test_run_rules` TAGS per root suite → Build Now preview/confirm; Jenkins `suite_path` resolved dynamically (args, recent launches, or user).
+
+### Added — Instance configuration (`zebrunner-config.json`)
+
+| Key | Description |
+|-----|-------------|
+| `localeTestRunRules` | Per-project Build Now rules for non-`en_US` locales (`enabled`, `projectKeys`, `enUsOnlyFeatureSuites`, `suiteNameMatch`) |
+| `relaunchFailures` | Launch name exclusions and batch cap for `/relaunch-regression-failures` (`excludeLaunchNamePatterns`, `maxLaunchesPerPlatform`) |
+
+Override via `ZEBRUNNER_CONFIG_JSON` or custom config path. Non-CUSTOMER: set `localeTestRunRules.enabled: false` and adjust `relaunchFailures`.
+
+### Changed
+
+- Version **9.1.0** across package, server manifest, Docker label, and catalogs (**63 tools**, **14 resources**, **17 prompts**).
+- **adv_start_launch** — Non-`en_US` locale previews warn and auto-merge `NOT_TAGS` exclusions when `localeTestRunRules` is enabled for the project.
+- Tool steering hints and descriptions for launch mutation workflows (`src/helpers/steering.ts`, `src/server.ts`).
+
+### Documentation
+
+- [GitHub Release v9.1.0](https://github.com/maksimsarychau/mcp-zebrunner/releases/tag/v9.1.0) — upgrade checklist, non-CUSTOMER guidance, quick examples.
+- [README.md](README.md) — launch mutation tools, 17 prompts, project-specific config section.
+- [TOOLS_CATALOG.md](TOOLS_CATALOG.md) — `adv_rerun_launch_failures`, `adv_start_launch`, config cross-links.
+- [docs/RESOURCES_AND_PROMPTS.md](docs/RESOURCES_AND_PROMPTS.md) — new prompts + project-specific automation configuration.
+- [docs/TEST_PROMPTS.md](docs/TEST_PROMPTS.md) — manual test scenarios for relaunch and feature-scoped launch.
+- [custom-catalog.yaml](custom-catalog.yaml), [mcp-catalog.yaml](mcp-catalog.yaml) — prompt counts updated.
+- [docs/AI_MCP_BENEFITS.md](docs/AI_MCP_BENEFITS.md) — dual-MCP gap table (what Advanced does not cover); official MCP now ~70 tools / 10 prompts per [Zebrunner MCP docs](https://zebrunner.com/documentation/guide/mcp/).
+- [docs/RESOURCES_AND_PROMPTS.md](docs/RESOURCES_AND_PROMPTS.md) — official vs Advanced prompt routing section.
+- README dual-MCP table refreshed (launcher platform, file triage, `list_projects`).
+- `zebrunner://mcp-routing` resource — expanded official-server `best_for` list ([src/resources.ts](src/resources.ts)).
+- Internal parity docs refreshed against official MCP guide + `api-docs.json` (gitignored): `docs/API_COVERAGE.md`, `docs/OFFICIAL_MCP_PARITY.md`.
+
+## v9.0.5 — Multi-arch Docker images (amd64 + arm64)
+
+### Changed
+
+- **Docker Hub** — release builds publish **multi-architecture** manifests (`linux/amd64`, `linux/arm64`) via `npm run docker:build:multiarch` (`scripts/docker-build-push.sh`). Fixes `docker pull` on Apple Silicon while keeping EKS amd64 support under the same tag.
+- **Docs** — `docs/DOCKER_USAGE.md`, `docs/HOSTING_GUIDE.md` updated with buildx workflow; Dockerfile `org.opencontainers.image.version` label.
+
+### Included (9.0.4)
+
+- OAuth PKCE token exchange fix, dependency audit cleanup, `login-routes` issued-code typing.
+
+## v9.0.4 — OAuth PKCE token exchange fix
+
+### Fixed
+
+- **Dependencies** — clean `npm audit` (0 vulnerabilities): `@anthropic-ai/sdk` ^0.99.0 (GHSA-p7fg-763f-g4gf), plus axios, zod, typescript, tsx, `@types/node`, `node-addon-api`, `node-gyp`. `fluent-ffmpeg` unchanged (deprecated, no CVE). Production Docker image unchanged (`npm prune --production` drops devDeps).
+
+- **PKCE (Cursor / Claude / mcp-remote)** — `challengeForAuthorizationCode` returns the stored `codeChallenge` from issued authorization codes (`peekIssuedCode` on `OAuthFlowStore`). Previously returned `''`, so MCP SDK local PKCE validation failed and token exchange returned 500 ("Failed to complete OAuth exchange").
+- **`login-routes.ts`** — store selfauth (`email`) vs Okta (`oktaAccessToken`) issued-code payloads on the correct provider (fixes TypeScript union and wrong-field risk).
+
+### Heads-up (operations)
+
+- **Multi-replica HTTP** — shared `/data` PVC for `tokens.enc` + `oauth-flow` is required; **Ingress session affinity** on `/mcp` is recommended so Streamable HTTP sessions are not split across pods (`Server not initialized` after OAuth).
+
+## v9.0.3 — OAuth hardening, health diagnostics, E2E reliability
+
+### Fixed
+
+- **CodeQL / query params** — `queryParamString()` on OAuth routes; `sanitizeOAuthStoreKey()` rejects non-string keys (duplicate `?state=` no longer coerced).
+- **Bearer auth** — validate `verifyBearer` payload (username, token, optional `baseUrl`) before attaching to `req.auth`.
+- **E2E** — shared `tests/e2e/server-startup.ts`; `MCP_SKIP_INTEGRITY_CHECK` for local runs when `.integrity-signature` is stale after edits.
+
+### Changed
+
+- **`GET /health`** — `storage` block (token + OAuth flow paths/counts); top-level `status: ok` and HTTP 200 preserved for probes.
+- **`MCP_SKIP_INTEGRITY_CHECK`** — documented in `.env.example` (dev/E2E only; do not set in production).
+
+## v9.0.2 — MCP OAuth redirect URI recovery (Cursor, Claude Code)
+
+### Fixed
+
+- **`Unregistered redirect_uri`** after redeploy when MCP clients use redirect URIs not in recovered DCR records — expanded fallback list (Cursor `cursor://…`, Claude Code loopback `/callback`, existing Claude Desktop/mcp-remote `/oauth/callback` loopback).
+- **Stale persisted `mcp_*` clients** — `resolveMcpOAuthClient()` merges canonical redirect URIs into on-disk OAuth flow store records on `getClient` (selfauth + Okta HTTP modes).
+
+### Changed
+
+- Optional env **`OAUTH_RECOVERED_REDIRECT_URIS`** (comma-separated) appends extra redirect URIs for recovered clients.
+- **`GET /health`** — expanded JSON with `mcpServerUrl`, `zebrunnerUrlFromEnv`, and `storage` (token store path/count, OAuth flow store directory and file counts, recovered redirect URI count). **Backward compatible:** still HTTP **200** and top-level `"status":"ok"`; storage issues appear under `storage.health: "degraded"` only.
+- **E2E** — `MCP_SKIP_INTEGRITY_CHECK=true` in test server spawn (dev only); startup waiter accepts HTTP or STDIO ready line; fixes false failures when `.integrity-signature` is stale after local edits.
+
+## v9.0.1 — Shared OAuth flow store (multi-replica HTTP fix)
+
+### 🐛 Fixed
+
+- **OAuth login across Kubernetes replicas** — `selfauth` and Okta HTTP modes no longer keep pending auth, issued codes, or DCR clients only in process memory. Flow state is persisted under `dirname(TOKEN_STORE_PATH)/oauth-flow` (encrypted per-key files on the same volume as `tokens.enc`), fixing `Invalid or expired state` when `/authorize` and POST `/login` hit different pods.
+- New modules: `src/http/crypto.ts`, `src/http/oauth-flow-store.ts` (`InMemoryOAuthFlowStore` for tests; `FileOAuthFlowStore` when `TOKEN_STORE_PATH` + `TOKEN_STORE_KEY` are set).
+
+### 🔧 Changed
+
+- Optional env `OAUTH_FLOW_STORE_DIR` overrides the default OAuth flow directory.
+- **STDIO mode unchanged** — no OAuth flow store wiring on the STDIO startup path.
+
+### 📋 Ops notes
+
+- All replicas must share the PVC mounted at `TOKEN_STORE_PATH`. Session affinity on `/mcp` is still recommended (MCP session IDs remain in-memory per pod).
+- Rare concurrent writes to single-file `tokens.enc` on simultaneous first-time logins are unchanged; per-user token files remain a future improvement.
+
+## v9.0.0 — Advanced Zebrunner MCP Server (rebrand + coexistence with official MCP)
+
+### ⚠️ Breaking changes
+
+- **Every tool is now exposed only under its `adv_<name>` form** (e.g. `adv_create_test_case`, `adv_list_test_runs`, `adv_get_test_execution_history`). Calls to the legacy short names (`adv_create_test_case`, `adv_list_test_runs`, etc.) will fail unless the rollback escape hatch below is enabled.
+- **Server rebranded to "Advanced Zebrunner MCP Server"**. The npm package name (`mcp-zebrunner`), MCP registry id (`io.github.maksimsarychau/mcp-zebrunner`), MCP protocol `name` and `.cursor/mcp.json` config key remain unchanged.
+- This release is **safe to run side-by-side with Zebrunner's official hosted MCP** (beta) at `https://{workspace}.zebrunner.com/api/mcp`. The 8 historical tool-name collisions (e.g. `adv_create_test_case`, `adv_list_test_runs`, `adv_get_test_execution_history`) are eliminated because all of our tools are now `adv_*`.
+
+### 🛟 Rollback escape hatch
+
+If you cannot migrate prompts / agent rules / scripts immediately, set:
+
+```bash
+ZEBRUNNER_REGISTER_LEGACY_ALIASES=true
+```
+
+Every legacy short name will be re-registered as a deprecated alias that routes to the same handler as its `adv_<name>` counterpart. Description starts with `[deprecated alias — use adv_<name>] ...`. Metrics still record under the canonical `adv_` name. The escape hatch will be removed in a future major release; treat it as a migration window, not a long-term option.
+
+### ✨ New
+
+- New static MCP resource `zebrunner://mcp-routing` and new `adv_about_mcp_tools` mode `routing` — both surface the dual-MCP decision table (when to use official `zebrunner` vs this server).
+- Dual-MCP parity and routing (via MCP surfaces in the public repo):
+  - `zebrunner://mcp-routing` resource — human-readable tool-by-tool diff and routing table
+  - `adv_about_mcp_tools` with `mode='routing'` — same guidance inside chat
+
+### 🔧 Changed
+
+- Every tool description now starts with the `[Advanced Zebrunner MCP]` prefix to help LLMs disambiguate when both MCPs are connected.
+- Fixed pre-existing description bugs in `adv_create_test_case` / `adv_update_test_case` / `adv_get_test_case_by_key` that referenced non-existent tools (`list_automation_states`, `list_priorities`, `list_custom_fields`). They now point to the actual `adv_get_automation_states` / `adv_get_automation_priorities` / `project_fields_layout` resource (and recommend the official MCP's `list_custom_fields` in dual-MCP setups).
+- Steering hints emitted by mutation tools ([src/helpers/steering.ts](src/helpers/steering.ts)) updated to the `adv_*` form.
+- Rebrand sweep across [README.md](README.md) (with new "Dual-MCP setup" section), [INSTALL-GUIDE.md](INSTALL-GUIDE.md), [MCP_NPM_INSTALLATION_GUIDE.md](MCP_NPM_INSTALLATION_GUIDE.md), [docs/EXECUTIVE_SUMMARY.md](docs/EXECUTIVE_SUMMARY.md), [TOOLS_CATALOG.md](TOOLS_CATALOG.md), [server.json](server.json), [server.yaml](server.yaml), [package.json](package.json) description, OAuth resource name in [src/http/server.ts](src/http/server.ts), HTTP UI titles in `src/http/{login,settings,reset}-routes.ts`, and the startup log in [src/config/manager.ts](src/config/manager.ts).
+
+### 🤝 Coexistence with the official Zebrunner MCP
+
+- The two servers expose disjoint tool namespaces (our prefix vs. their unprefixed names).
+- Prompts are also disjoint (our 17 reporting/role-specific prompts vs. the official 10 triage/TCM/launcher recipes).
+- The README's "Dual-MCP setup" section shows the canonical `.cursor/mcp.json` for running both at once and includes a rule-of-thumb table.
+
+### 📦 Files / versions bumped
+
+- `package.json` 8.3.0 → 9.0.0
+- `package-lock.json` 8.3.0 → 9.0.0
+- `server.json` (registry + 2 transports) 8.3.0 → 9.0.0
+
+### 🔮 Compatibility notes
+
+- Single-server users (no official MCP loaded) who relied on legacy tool names must either (a) migrate their prompts/scripts to `adv_<name>`, or (b) set `ZEBRUNNER_REGISTER_LEGACY_ALIASES=true` until they have migrated.
+- Dual-MCP users gain disambiguation automatically: every advanced tool starts with `adv_`, every description starts with `[Advanced Zebrunner MCP]`, and `@zebrunner://mcp-routing` / `adv_about_mcp_tools mode='routing'` provide the decision table.
+
+## v8.3.0
+
+### New: Regression Results Analyzer
+
+Added `adv_regression_results_analyzer` — a comprehensive tool that generates a complete regression testing summary for a milestone and/or build number, with all data sourced from TCM Public API.
+
+**New file:**
+- `src/handlers/regression-results-analyzer.ts` — Full analysis pipeline: milestone resolution, test run fetching, test case aggregation, new-bug detection, and formatted output generation.
+
+**New tool registered in `src/server.ts`:**
+- `adv_regression_results_analyzer` — Accepts milestone name, build number, project alias, and optional previous milestone. Produces a multi-section report.
+
+**Report sections:**
+
+| Section | Description |
+|---------|-------------|
+| `overview` | Summary table (total passed/failed/skipped/untested, pass rate) + per-run breakdown with coverage status (✅ = all failures covered by bugs) |
+| `new_bugs` | Bugs detected via test-case-level status-change comparison with previous milestone. Shows affected test case title for context. |
+| `top_bugs` | Top N most frequent bugs across all runs ranked by failure count with percentage |
+| `bugs_per_suite` | Known issues grouped by test run with affected test counts (includes empty suites by default) |
+| `slowest_tests` | Top N slowest tests across the milestone with duration |
+
+**Key features:**
+- **Aggregated summary table** — Total passed/failed/skipped/untested, pass rate (executed only), total bugs, new bugs count.
+- **Per-run coverage indicator** — ✅ when run is closed AND all failures have linked bugs; ⚠️ with uncovered count otherwise.
+- **Auto-detect previous milestone** — If `previous_milestone` not provided, automatically picks the preceding milestone from sorted milestone list by date.
+- **Enhanced new-bugs detection** — A bug is "new" if: (1) it didn't exist in the previous milestone, OR (2) it existed but now affects test cases that were previously passing/untested. Includes sample test case title for context.
+- **Clickable milestone link** — Report header links to Zebrunner automation launches page filtered by milestone.
+- **Optional `max_test_duration_ms`** — Filter anomalous durations in slowest-tests section.
+- **Optional `include_empty_suites`** (default: true) — Show/hide runs with 0 linked bugs in bugs_per_suite.
+- **Live data timestamp** — Footer notes data reflects live TCM state at generation time.
+- **Performance optimizations** — Milestone list caching, higher parallelism (batch size 10) for previous milestone fetch, early-exit in new-bug detection loop.
+
+**New MCP prompt (`src/prompts.ts`):**
+- `regression-summary` — Guides the LLM to call `adv_regression_results_analyzer` with correct parameters. Instructs to always determine `previous_milestone` for new-bugs detection.
+
+## v8.2.0
 ### Dynamic Configuration & Hardcoding Removal
 
 Introduced `zebrunner-config.json` — an instance-specific configuration file that externalizes values previously hardcoded for a single Zebrunner workspace. The MCP server now works out-of-the-box with any Zebrunner instance by customizing this file. Built-in defaults match the original values; if the file is missing or invalid, the server falls back to defaults automatically.
@@ -12,7 +707,7 @@ Introduced `zebrunner-config.json` — an instance-specific configuration file t
 
 **Modified files:**
 - `src/utils/widget-sql.ts` — `TEMPLATE`, `PLATFORM_MAP`, and default `dashboardName` now read from `getConfig()` via new `getTemplate()` and `getPlatformMap()` accessors. Old constants kept as deprecated exports for backward compatibility.
-- `src/server.ts` — `PROJECT_ALIASES` replaced with `getProjectAliases()` reading from config. `resolveProjectId()` logs a warning when an alias is resolved, suggesting customization. All `TEMPLATE.*` references replaced with `getTemplate().*`. Import tool (`import_launch_results_to_test_run`) now dynamically fetches TCM result statuses via `client.listResultStatuses()` and builds a mapping by case-insensitive name matching, falling back to `DEFAULT_STATUS_MAP` on failure.
+- `src/server.ts` — `PROJECT_ALIASES` replaced with `getProjectAliases()` reading from config. `resolveProjectId()` logs a warning when an alias is resolved, suggesting customization. All `TEMPLATE.*` references replaced with `getTemplate().*`. Import tool (`adv_import_launch_results_to_test_run`) now dynamically fetches TCM result statuses via `client.listResultStatuses()` and builds a mapping by case-insensitive name matching, falling back to `DEFAULT_STATUS_MAP` on failure.
 - `src/api/enhanced-client.ts` — `testConnection()` uses `getConfig().testConnectionProjectKey` instead of hardcoded `'MCP'`.
 - `src/handlers/report-handler.ts` — `fetchBugs()` uses `getConfig().dashboardNames.bugsReproRate`. `fetchCoverage()` now fetches ALL automation states dynamically and counts test cases per state, instead of hardcoding three state names. Widget template IDs read from config.
 - `src/handlers/reports/types.ts` — `CoverageData` extended with `states: Record<string, number>` for dynamic per-state counts (backward-compat fields `automated/manual/notAutomated` kept).
@@ -26,7 +721,7 @@ Introduced `zebrunner-config.json` — an instance-specific configuration file t
 
 | Key | Description |
 |-----|-------------|
-| `projectAliases` | Maps short names (`web`, `android`, etc.) to Zebrunner project keys |
+| `projectAliases` | Short name → Zebrunner project key (used across reporting, wizard, Jira plan, test impact) |
 | `testConnectionProjectKey` | Project key for connection testing |
 | `widgetTemplates` | Numeric IDs for SQL widget templates (tenant-specific) |
 | `dashboardNames` | Dashboard display names for widget SQL queries |
@@ -52,13 +747,13 @@ Added the ability to fetch and display the **change history** (audit log) for te
 | `history_limit` | number (1–100) | `20` | Max history entries per test case |
 
 **Tools with history support:**
-- `get_test_case_by_key` — Single test case (also renders Change History section in markdown format)
-- `get_test_cases_advanced` — Advanced filtering with bulk history enrichment
-- `get_test_cases_by_automation_state` — State-based filtering with bulk history
-- `get_test_case_by_title` — Title search with bulk history
-- `get_test_case_by_filter` — Filter-based search with bulk history
-- `get_all_tcm_test_cases_by_project` — Full project export with bulk history
-- `get_test_cases_by_suite_smart` — Suite-based retrieval with bulk history
+- `adv_get_test_case_by_key` — Single test case (also renders Change History section in markdown format)
+- `adv_get_test_cases_advanced` — Advanced filtering with bulk history enrichment
+- `adv_get_test_cases_by_automation_state` — State-based filtering with bulk history
+- `adv_get_test_case_by_title` — Title search with bulk history
+- `adv_get_test_case_by_filter` — Filter-based search with bulk history
+- `adv_get_all_tcm_test_cases_by_project` — Full project export with bulk history
+- `adv_get_test_cases_by_suite_smart` — Suite-based retrieval with bulk history
 
 **Detected lifecycle events:**
 - `became_automated`, `became_manual`, `became_not_automated`, etc. — Dynamically generated from project automation states via `became_<state_name>` pattern
@@ -77,7 +772,7 @@ Added the ability to fetch and display the **change history** (audit log) for te
 - `events_only` — Only entries with lifecycle events (automation state changes, deprecation)
 - `all` — All change entries including metadata changes
 
-**Markdown rendering** (on `get_test_case_by_key` with `format='markdown'`):
+**Markdown rendering** (on `adv_get_test_case_by_key` with `format='markdown'`):
 - Appends a "Change History" section with timestamped entries grouped by author
 - Shows events and truncated before/after values for each field change
 
@@ -85,13 +780,22 @@ Added the ability to fetch and display the **change history** (audit log) for te
 - Concurrency limited to 5 parallel API requests to avoid rate limiting
 - Warning emitted when history is fetched for more than 20 test cases at once
 
+**Updated files:**
+- `src/server.ts` — Tool registration with Zod input schema (14 parameters including `max_test_duration_ms`, `include_empty_suites`).
+- `src/prompts.ts` — `buildRegressionSummaryPrompt()` function and prompt registration.
+- `TOOLS_CATALOG.md` — Full tool documentation with sections, parameters, and usage examples.
+- `tools.json` — Tool entry added.
+- `tests/unit/prompt-registry.test.ts` — Expected count updated (14 → 15).
+- `tests/unit/tool-registry-coverage.test.ts` — Expected counts updated (60 → 61).
+- `tests/helpers/tool-coverage-matrix.ts` — Smoke test input added.
+
 ### Improved Tool Routing for LLM Clients
 
-Improved tool descriptions to fix LLM routing issues where prompts like "get results for MCP during last 7 days" would incorrectly route to `get_all_launches_for_project` instead of `get_platform_results_by_period`.
+Improved tool descriptions to fix LLM routing issues where prompts like "get results for MCP during last 7 days" would incorrectly route to `adv_get_all_launches_for_project` instead of `adv_get_platform_results_by_period`.
 
-- `get_platform_results_by_period` — description now explicitly mentions trigger phrases: "results", "pass rate", "test statistics", "results for last N days", "how many passed/failed". Added concrete project key examples (`DEF`, `MCP`).
-- `get_all_launches_for_project` — description changed from "Get all launches" to "List individual launch executions" with explicit negative guidance: "NOT for aggregated results/pass rates".
-- `get_all_launches_with_filter` — same negative guidance added: "NOT for aggregated results/pass rates".
+- `adv_get_platform_results_by_period` — description now explicitly mentions trigger phrases: "results", "pass rate", "test statistics", "results for last N days", "how many passed/failed". Added concrete project key examples (`DEF`, `MCP`).
+- `adv_get_all_launches_for_project` — description changed from "Get all launches" to "List individual launch executions" with explicit negative guidance: "NOT for aggregated results/pass rates".
+- `adv_get_all_launches_with_filter` — same negative guidance added: "NOT for aggregated results/pass rates".
 - Updated descriptions in `tools.json`, `README.md`, and `TOOLS_CATALOG.md` to match.
 
 ---
@@ -286,17 +990,17 @@ LLM evaluation tests now capture Anthropic API token usage and estimate costs.
 - **Cost estimation** — `estimateCost()` in `tests/eval/eval-report.ts` uses hardcoded Anthropic pricing (Claude 4 Opus/Sonnet/Haiku) to calculate `$input + $output = $total`.
 - **Report integration** — console scorecard and markdown/JSON reports now include "Token Usage" sections with totals, judge breakdown, and estimated cost.
 
-### Extended `about_mcp_tools` — Metrics Mode
+### Extended `adv_about_mcp_tools` — Metrics Mode
 
 - New `mode: "metrics"` — returns a markdown table of per-tool session stats (calls, durations, response sizes, errors), or "No tool calls recorded" for empty sessions.
 - All modes now display `MCP version: X.Y.Z` in their output header.
-- Removed standalone `get_tool_metrics` tool — functionality fully integrated into `about_mcp_tools` (tool count remains at 60).
+- Removed standalone `get_tool_metrics` tool — functionality fully integrated into `adv_about_mcp_tools` (tool count remains at 60).
 
 ### New `/session-metrics` Prompt
 
 Added a 14th MCP prompt accessible via `/session-metrics` in Claude Desktop/Code.
 
-- No arguments required — instructs the LLM to call `about_mcp_tools` with `mode: "metrics"` and present a session usage summary.
+- No arguments required — instructs the LLM to call `adv_about_mcp_tools` with `mode: "metrics"` and present a session usage summary.
 - Category: Utility.
 - Prompt count updated from 13 → 14 across all files.
 
@@ -315,12 +1019,12 @@ Three issues identified during code review, all fixed:
 - **New:** `tests/unit/tool-metrics.test.ts` — 10 tests for `ToolMetrics.record()`, `getSummaryMarkdown()`, `reset()`, and `wrapToolHandler()` (success, error, exception, arg passthrough).
 - **New:** `tests/unit/eval-token-tracking.test.ts` — 5 tests for `estimateCost()` across Claude models, zero tokens, and interface structure validation.
 - **Updated:** `tests/unit/prompt-registry.test.ts` — prompt count assertions 13 → 14.
-- **Updated:** `tests/unit/tool-schema-coverage.test.ts` — `about_mcp_tools` mode enum now includes `"metrics"`.
-- **New eval prompt:** `about_mcp_tools.metrics` in `tests/eval/eval-prompts.ts`.
+- **Updated:** `tests/unit/tool-schema-coverage.test.ts` — `adv_about_mcp_tools` mode enum now includes `"metrics"`.
+- **New eval prompt:** `adv_about_mcp_tools.metrics` in `tests/eval/eval-prompts.ts`.
 
 ### Documentation
 
-- **Updated:** `docs/TEST_PROMPTS.md` — added Section 17 (Tool Metrics & Token Tracking) with 7 test scenarios covering empty sessions, multi-tool metrics, error tracking, MCP Inspector verification, eval token reports, and JSON/markdown report validation. Added `about_mcp_tools` prompts 5–6 for metrics mode. Updated Section 15 with `/session-metrics` prompt test.
+- **Updated:** `docs/TEST_PROMPTS.md` — added Section 17 (Tool Metrics & Token Tracking) with 7 test scenarios covering empty sessions, multi-tool metrics, error tracking, MCP Inspector verification, eval token reports, and JSON/markdown report validation. Added `adv_about_mcp_tools` prompts 5–6 for metrics mode. Updated Section 15 with `/session-metrics` prompt test.
 - **Updated:** `docs/RESOURCES_AND_PROMPTS.md` — prompt count 13 → 14, added `/session-metrics` row to prompt reference table.
 - **Updated:** `README.md` — prompt count 13 → 14.
 - **Updated:** `change-logs.md`, `server.json`, `custom-catalog.yaml`, `mcp-catalog.yaml` — prompt count 13 → 14.
@@ -335,7 +1039,7 @@ Three issues identified during code review, all fixed:
 Added read-only reference data accessible via the `@` menu in MCP clients (Claude Desktop, Claude Code). Resources are fetched on demand and cached for 20 minutes.
 
 **Static resources (no API calls):**
-- `zebrunner://reports/types` — 6 report types for `generate_report` with descriptions, parameters, and examples.
+- `zebrunner://reports/types` — 6 report types for `adv_generate_report` with descriptions, parameters, and examples.
 - `zebrunner://periods` — 12 valid time period values (e.g., "Last 30 Days", "Week") with day equivalents and which tools accept them.
 - `zebrunner://charts` — Chart delivery formats (png, html, text) and chart types (pie, bar, line, etc.) for 17 tools.
 - `zebrunner://formats` — 5 output format parameter families used across tools.
@@ -354,7 +1058,7 @@ Added read-only reference data accessible via the `@` menu in MCP clients (Claud
 **Implementation:**
 - `src/resources.ts` — `ResourceCache` class with configurable TTL (default 20 min), LRU eviction (max 200 entries), and `registerResources()` function.
 - `resourceTrace()` debug logging for all template resource handlers to diagnose Inspector routing issues.
-- `getResourcesCatalog()` export for use by `about_mcp_tools`.
+- `getResourcesCatalog()` export for use by `adv_about_mcp_tools`.
 
 ### MCP Prompts (14 prompts)
 
@@ -382,7 +1086,7 @@ Added pre-built workflow instructions accessible via the `/` command in MCP clie
 
 **Implementation:**
 - `src/prompts.ts` — 14 builder functions (exported for unit testing) and `registerPrompts()`.
-- `getPromptsCatalog()` export for use by `about_mcp_tools`.
+- `getPromptsCatalog()` export for use by `adv_about_mcp_tools`.
 
 ### Tool Annotations (all 60 tools)
 
@@ -390,13 +1094,13 @@ Added MCP Tool Annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
 
 - 54 read-only tools: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`.
 - 6 mutation tools: `readOnlyHint: false` with per-tool flags:
-  - `update_test_suite`, `update_test_case`: `idempotentHint: true` (PUT/PATCH).
-  - `create_test_suite`, `create_test_case`, `manage_test_run`: `idempotentHint: false`.
-  - `import_launch_results_to_test_run`: `destructiveHint: true`, `idempotentHint: true`.
+  - `adv_update_test_suite`, `adv_update_test_case`: `idempotentHint: true` (PUT/PATCH).
+  - `adv_create_test_suite`, `adv_create_test_case`, `adv_manage_test_run`: `idempotentHint: false`.
+  - `adv_import_launch_results_to_test_run`: `destructiveHint: true`, `idempotentHint: true`.
 
-### Extended `about_mcp_tools`
+### Extended `adv_about_mcp_tools`
 
-The `about_mcp_tools` tool now discovers all MCP capabilities, not just tools.
+The `adv_about_mcp_tools` tool now discovers all MCP capabilities, not just tools.
 
 - New `mode: "prompts"` — returns a formatted catalog of all 13 `/prompts` grouped by category with titles, descriptions, and arguments.
 - New `mode: "resources"` — returns a formatted catalog of all 13 `@resources` split into static and template with URIs and descriptions.
@@ -447,9 +1151,9 @@ All dependencies reviewed and updated to latest stable versions. `npm audit` rep
 
 1047 total tests, 0 failures (up from ~990 in v7.1.0).
 
-- 31 new unit tests: tool annotation coverage (6 tests), catalog exports for prompts and resources (13 tests), `markdownForPrompts`/`markdownForResources` formatting (10 tests), `about_mcp_tools` extended modes (2 tests).
+- 31 new unit tests: tool annotation coverage (6 tests), catalog exports for prompts and resources (13 tests), `markdownForPrompts`/`markdownForResources` formatting (10 tests), `adv_about_mcp_tools` extended modes (2 tests).
 - 25 new unit tests for steering hints.
-- 8 new eval prompts: `about_mcp_tools.prompts`, `about_mcp_tools.resources`, 4 resource-aware prompts, 2 mutation eval prompts.
+- 8 new eval prompts: `adv_about_mcp_tools.prompts`, `adv_about_mcp_tools.resources`, 4 resource-aware prompts, 2 mutation eval prompts.
 - 10 mutation eval prompts extended with `expectedOutputPatterns` for steering hint markers.
 
 ### Documentation
@@ -466,13 +1170,13 @@ All dependencies reviewed and updated to latest stable versions. `npm audit` rep
 
 ### New Tools: Test Run Management & Launch Results Import
 
-**`manage_test_run` (Beta)** — Unified tool for creating, updating, and adding test cases to Zebrunner Test Runs.
+**`adv_manage_test_run` (Beta)** — Unified tool for creating, updating, and adding test cases to Zebrunner Test Runs.
 - **create**: `POST /test-runs` (201). Supports title, description, milestone, environment, configurations (up to 100 group/option pairs), and requirements.
 - **update**: `PATCH /test-runs/{id}` (200). Partial update — only provided fields change. WARNING: `configurations` is atomic (replaces all).
 - **add_cases**: `POST /test-runs/{id}/test-cases` (204 No Content). Supports adding by test case keys, suite selectors (IMMEDIATE/ALL_DESCENDANTS), or all project test cases. Follow-up GET verifies the updated count.
 - Two-step confirmation, audit logging, `skip_errors: true` by default.
 
-**`import_launch_results_to_test_run` (Beta)** — Cross-API bridge that imports automation launch results into a TCM Test Run.
+**`adv_import_launch_results_to_test_run` (Beta)** — Cross-API bridge that imports automation launch results into a TCM Test Run.
 - Reads tests from a Reporting API launch, extracts linked test case keys and statuses, maps them to TCM result statuses, and imports via `POST /test-runs/{id}/test-cases:import`.
 - Default status mapping: PASSED→Passed, FAILED→Failed, SKIPPED→Skipped, ABORTED→Blocked. Custom overrides via `status_mapping`.
 - Pre-flight validation shows matched, not-in-run, and no-launch-data test cases.
@@ -485,19 +1189,19 @@ All dependencies reviewed and updated to latest stable versions. `npm audit` rep
 
 All mutation tool success responses now include just-in-time guidance that steers the LLM toward logical follow-up actions, inspired by the Strands Agents steering pattern. Hints use plain text `Tip:` / `Note:` markers (no emoji).
 
-- **`create_test_suite`** — suggests `create_test_case` or sub-suite creation with the new suite ID.
-- **`create_test_case`** — always reminds that the case is draft and suggests `update_test_case` to publish. If `review` was not used, also suggests `validate_test_case`.
-- **`update_test_case`** — suggests `validate_test_case` (skipped if `review: true` was already used).
-- **`manage_test_run` create** — suggests populating the run via `add_cases` or importing launch results.
-- **`manage_test_run` update** — suggests `list_test_run_test_cases` to view assignments.
-- **`manage_test_run` add_cases** — suggests importing results or viewing cases.
-- **`import_launch_results_to_test_run`** — suggests viewing updated statuses or run summary.
-- **`create_test_case` preview** — reinforces the `draft=true` safety rule before confirmation.
+- **`adv_create_test_suite`** — suggests `adv_create_test_case` or sub-suite creation with the new suite ID.
+- **`adv_create_test_case`** — always reminds that the case is draft and suggests `adv_update_test_case` to publish. If `review` was not used, also suggests `adv_validate_test_case`.
+- **`adv_update_test_case`** — suggests `adv_validate_test_case` (skipped if `review: true` was already used).
+- **`adv_manage_test_run` create** — suggests populating the run via `add_cases` or importing launch results.
+- **`adv_manage_test_run` update** — suggests `adv_list_test_run_test_cases` to view assignments.
+- **`adv_manage_test_run` add_cases** — suggests importing results or viewing cases.
+- **`adv_import_launch_results_to_test_run`** — suggests viewing updated statuses or run summary.
+- **`adv_create_test_case` preview** — reinforces the `draft=true` safety rule before confirmation.
 
 ### Tool & Test Registry Updates
 
 - Tool count updated from 58 to 60 in registry coverage tests.
-- `tools.json` updated with `manage_test_run` and `import_launch_results_to_test_run` entries.
+- `tools.json` updated with `adv_manage_test_run` and `adv_import_launch_results_to_test_run` entries.
 - Smoke coverage matrix extended with new tool entries.
 - 7 new unit tests for mutation client test run methods.
 - 5 new eval prompts for test run management and launch import.
@@ -524,7 +1228,7 @@ Moved ASCII-safe encoding from the instance-level `transformRequest` (which inco
 **Custom field file reference scanning.**
 `collectAllFileUuids`, `applyUuidMapping`, and `stripFailedFileRefs` now scan `customField` TEXT values for markdown file references (`[name](/files/uuid)`, `![alt](/files/uuid)`) in addition to the existing root and step-level scanning.
 
-**`generate_report` marked Beta.**
+**`adv_generate_report` marked Beta.**
 Tool description now starts with `(Beta)`.
 
 **Updated tool descriptions.**
@@ -540,11 +1244,11 @@ All entry points (`server.ts`, `index.ts`, `index-enhanced.ts`, `index-working-e
 When using `source_case_key` to copy a test case, the source test case URL is now automatically prepended to the description (e.g. `**Source:** [MCP-29](https://...)`). This applies in all cases — whether the description is inherited from the source or explicitly provided.
 
 **Forced draft on create.**
-`create_test_case` now always sets `draft: true` regardless of the provided value or the source test case's draft status. This safety measure ensures AI-generated test cases are clearly identifiable. Use `update_test_case` to publish when ready.
+`adv_create_test_case` now always sets `draft: true` regardless of the provided value or the source test case's draft status. This safety measure ensures AI-generated test cases are clearly identifiable. Use `adv_update_test_case` to publish when ready.
 
 ### Documentation Overhaul
 
-- **`TEST_PROMPTS.md`** — Added section 13 "Mutation Tools (Beta)" with 14 new test prompts covering `create_test_case`, `update_test_case`, `create_test_suite`, `update_test_suite`, and 2 negative safety prompts. Fixed tool count (52 → 55+) and `get_test_suites` → `list_test_suites` naming. Updated version to 7.0.1.
+- **`TEST_PROMPTS.md`** — Added section 13 "Mutation Tools (Beta)" with 14 new test prompts covering `adv_create_test_case`, `adv_update_test_case`, `adv_create_test_suite`, `adv_update_test_suite`, and 2 negative safety prompts. Fixed tool count (52 → 55+) and `get_test_suites` → `adv_list_test_suites` naming. Updated version to 7.0.1.
 - **`EXECUTIVE_SUMMARY.md`** — Added mutation safety section, v7.x timeline entry, updated tool count (40+ → 55+), added mutation example to comparison table.
 - **`AI_MCP_BENEFITS.md`** — Added "Safe Test Case Authoring" section, updated tool count (40+ → 55+), added mutation domain.
 - **`EVALUATION_FRAMEWORK.md`** — Updated tool counts (52 → 58), prompt counts (74 → 100), total assertions (102 → 154).
@@ -566,10 +1270,10 @@ Introduces write-capable MCP tools for creating and updating Test Suites and Tes
 
 | Tool | Method | Description |
 |------|--------|-------------|
-| `create_test_suite` | POST | Create a new Test Suite (root or nested). |
-| `update_test_suite` | PUT | Full replacement update of an existing Test Suite. |
-| `create_test_case` | POST | Create a new Test Case with runtime validation. Supports `{file_path}` attachments and optional `source_case_key` to pre-populate from an existing test case. |
-| `update_test_case` | PATCH | Partial update of a Test Case by numeric ID or string key. Supports `{file_path}` attachments. |
+| `adv_create_test_suite` | POST | Create a new Test Suite (root or nested). |
+| `adv_update_test_suite` | PUT | Full replacement update of an existing Test Suite. |
+| `adv_create_test_case` | POST | Create a new Test Case with runtime validation. Supports `{file_path}` attachments and optional `source_case_key` to pre-populate from an existing test case. |
+| `adv_update_test_case` | PATCH | Partial update of a Test Case by numeric ID or string key. Supports `{file_path}` attachments. |
 
 **Safety Features:**
 - **Two-call confirmation gate:** Preview → user approval → execute with `confirm: true`.
@@ -577,7 +1281,7 @@ Introduces write-capable MCP tools for creating and updating Test Suites and Tes
 - **Read-back verification:** After mutations, the server fetches the updated record and computes a field-by-field diff.
 - **Runtime validation:** Priorities, automation states, and custom fields are validated against project settings before execution.
 - **Dry-run mode:** `dry_run: true` returns the raw payload without any validation or execution.
-- **Atomic update warnings:** `steps` and `requirements` in `update_test_case` warn that they replace all existing items.
+- **Atomic update warnings:** `steps` and `requirements` in `adv_update_test_case` warn that they replace all existing items.
 - **MCP annotations:** All tools declare `readOnlyHint: false` with appropriate `destructiveHint` and `idempotentHint` values.
 - **Resilient file handling:** All file download/upload operations are wrapped in try-catch — failures are reported as warnings without blocking the tool.
 
@@ -586,14 +1290,14 @@ Introduces write-capable MCP tools for creating and updating Test Suites and Tes
 - Both root-level and step-level attachments support `{file_path}`.
 - Internal `uploadFile` and `downloadFile` methods on the mutation client (not exposed as public tools).
 
-**`create_test_case` enhancements:**
+**`adv_create_test_case` enhancements:**
 - **Enhanced preview:** Shows both "Fields to be set" and "Fields that will be null/default (not provided)" for full visibility of omissions.
 - **Optional `source_case_key`:** Pre-populate fields from an existing test case by key. Explicitly passed fields override source values. Priority and automation state are resolved by name for cross-project compatibility.
 - **Cross-project file re-upload:** When using `source_case_key` across projects, file attachments are automatically downloaded and re-uploaded to the target project, with fallback to stripping and a warning on failure.
 
 **Enhanced Tools:**
-- `get_tcm_suite_by_id` — Added `mode` parameter (`simple`/`full`) with direct Public API lookup for simple mode.
-- `get_test_case_by_key` — Updated description to recommend `json` format as data source for mutation tools.
+- `adv_get_tcm_suite_by_id` — Added `mode` parameter (`simple`/`full`) with direct Public API lookup for simple mode.
+- `adv_get_test_case_by_key` — Updated description to recommend `json` format as data source for mutation tools.
 
 **New Files:**
 - `src/api/mutation-client.ts` — Dedicated axios wrapper for POST/PUT/PATCH, file upload/download, and settings GETs on the Public API.
@@ -606,9 +1310,9 @@ Introduces write-capable MCP tools for creating and updating Test Suites and Tes
 
 ## v6.7.0 (2026-03-28)
 
-### Universal Report Generator — `generate_report`
+### Universal Report Generator — `adv_generate_report`
 
-Replaces `generate_quality_dashboard` with a universal `generate_report` tool supporting 6 report types. Accepts single or multiple report types per call.
+Replaces `generate_quality_dashboard` with a universal `adv_generate_report` tool supporting 6 report types. Accepts single or multiple report types per call.
 
 **Report Types:**
 
@@ -623,7 +1327,7 @@ Replaces `generate_quality_dashboard` with a universal `generate_report` tool su
 
 **Architecture:** Modular design with shared fetch methods in `ReportHandler` and individual report generators in `src/handlers/reports/`. Each report module is independent and reuses shared data fetching.
 
-**Breaking Change:** `generate_quality_dashboard` is removed. Use `generate_report` with `report_types: ["quality_dashboard"]` for equivalent behavior.
+**Breaking Change:** `generate_quality_dashboard` is removed. Use `adv_generate_report` with `report_types: ["quality_dashboard"]` for equivalent behavior.
 
 ---
 
@@ -669,7 +1373,7 @@ The default HTTP request timeout for all API clients has been increased from 30 
 
 ### Generic Field-Path Filtering for Test Cases
 
-#### New: `field_path` / `field_value` / `field_match` parameters on `get_test_cases_advanced` and `get_test_case_by_filter`
+#### New: `field_path` / `field_value` / `field_match` parameters on `adv_get_test_cases_advanced` and `adv_get_test_case_by_filter`
 
 Added the ability to filter test cases by **any field** — including custom fields, nested objects, and top-level properties — using dot-notation paths. The Zebrunner Public API does not support RQL filtering on `customField` or many nested fields, so this feature paginates all server-side results and applies client-side matching.
 
@@ -702,7 +1406,7 @@ Added the ability to filter test cases by **any field** — including custom fie
 
 ### Flaky Test Detection Tool
 
-#### New: `find_flaky_tests` — cross-launch flaky test analysis with 3-phase detection
+#### New: `adv_find_flaky_tests` — cross-launch flaky test analysis with 3-phase detection
 
 Identifies flaky tests across multiple launches using a comprehensive 3-phase approach:
 
@@ -747,14 +1451,14 @@ Added `chart` (output format) and `chart_type` (chart shape override) to 17 tool
 
 | Chart Type | Tools |
 |------------|-------|
-| **Pie** | `get_launch_test_summary`, `get_launch_summary`, `get_test_run_by_id`, `list_test_run_test_cases`, `get_bug_review` |
-| **Bar** | `generate_weekly_regression_stability_report`, `detailed_analyze_launch_failures`, `find_flaky_tests`, `get_top_bugs`, `analyze_regression_runtime`, `aggregate_test_cases_by_feature` |
-| **Line** | `get_test_execution_history` |
-| **Stacked Bar** | `get_all_launches_for_project`, `get_all_launches_with_filter`, `list_test_runs`, `get_launch_details`, `get_platform_results_by_period` |
+| **Pie** | `adv_get_launch_test_summary`, `adv_get_launch_summary`, `adv_get_test_run_by_id`, `adv_list_test_run_test_cases`, `adv_get_bug_review` |
+| **Bar** | `adv_generate_weekly_regression_stability_report`, `adv_detailed_analyze_launch_failures`, `adv_find_flaky_tests`, `adv_get_top_bugs`, `adv_analyze_regression_runtime`, `adv_aggregate_test_cases_by_feature` |
+| **Line** | `adv_get_test_execution_history` |
+| **Stacked Bar** | `adv_get_all_launches_for_project`, `adv_get_all_launches_with_filter`, `adv_list_test_runs`, `adv_get_launch_details`, `adv_get_platform_results_by_period` |
 
-Any `chart_type` can be used with any tool — e.g., `get_platform_results_by_period` with `chart_type: 'pie'` renders a pie chart instead of its default stacked bar.
+Any `chart_type` can be used with any tool — e.g., `adv_get_platform_results_by_period` with `chart_type: 'pie'` renders a pie chart instead of its default stacked bar.
 
-**Additional fix:** `get_platform_results_by_period` chart rendering now auto-discovers column names from the SQL widget response instead of hardcoding `PLATFORM`/`PASSED`/`FAILED` — fixes "Unknown" label bug.
+**Additional fix:** `adv_get_platform_results_by_period` chart rendering now auto-discovers column names from the SQL widget response instead of hardcoding `PLATFORM`/`PASSED`/`FAILED` — fixes "Unknown" label bug.
 
 **Implementation:** Pure TypeScript SVG generation + `sharp` PNG rasterization (no new dependencies). Chart.js loaded from CDN only in HTML output.
 
@@ -846,30 +1550,30 @@ Added `count_only: z.boolean().default(false)` to all tools that return potentia
 
 | Tool | Trigger | Notes |
 |---|---|---|
-| `get_test_cases_by_automation_state` | `get_all: true, count_only: true` | Counts by automation state |
-| `get_test_case_by_title` | `get_all: true, count_only: true` | Counts title matches |
-| `get_test_case_by_filter` | `get_all: true, count_only: true` | Counts with RQL filters |
-| `get_test_cases_advanced` | `count_only: true` | Counts with advanced filters (page-based tool) |
-| `get_all_tcm_test_cases_by_project` | `count_only: true` | Counts all project test cases |
-| `get_all_tcm_test_cases_with_root_suite_id` | `count_only: true` | Counts all, skips hierarchy enrichment |
-| `get_test_cases_by_suite_smart` | `count_only: true` | Auto-detects suite type, then counts |
+| `adv_get_test_cases_by_automation_state` | `get_all: true, count_only: true` | Counts by automation state |
+| `adv_get_test_case_by_title` | `get_all: true, count_only: true` | Counts title matches |
+| `adv_get_test_case_by_filter` | `get_all: true, count_only: true` | Counts with RQL filters |
+| `adv_get_test_cases_advanced` | `count_only: true` | Counts with advanced filters (page-based tool) |
+| `adv_get_all_tcm_test_cases_by_project` | `count_only: true` | Counts all project test cases |
+| `adv_get_all_tcm_test_cases_with_root_suite_id` | `count_only: true` | Counts all, skips hierarchy enrichment |
+| `adv_get_test_cases_by_suite_smart` | `count_only: true` | Auto-detects suite type, then counts |
 
 **Suite, launch, milestone, test run, and analytical tools (11 — new batch):**
 
 | Tool | Trigger | Pattern | Notes |
 |---|---|---|---|
-| `list_test_suites` | `count_only: true` | Pagination loop | Counts all suites via pageToken loop |
-| `get_all_subsuites` | `count_only: true` | In-memory count | Loads all, returns descendant count |
-| `get_tcm_test_suites_by_project` | `count_only: true` | Pagination loop | Counts suites via pageToken loop |
-| `get_all_tcm_test_case_suites_by_project` | `count_only: true` | In-memory count | Counts all suites, skips hierarchy |
-| `get_all_launches_for_project` | `count_only: true` | API `_meta.total` | Single cheap API call |
-| `get_all_launches_with_filter` | `count_only: true` | API `_meta.total` | Single cheap API call with filters |
-| `get_project_milestones` | `count_only: true` | API `_meta.total` / pagination | Uses API total for all/completed; paginates for incomplete/overdue |
-| `list_test_runs` | `count_only: true` | Pagination loop | Counts test runs via pageToken loop with filters |
-| `get_launch_test_summary` | `count_only: true` | Handler early-return | Returns total + per-status counts, skips session/JIRA resolution |
-| `get_test_execution_history` | `count_only: true` | Handler early-return | Returns execution count + pass rate without formatting |
-| `detailed_analyze_launch_failures` | `count_only: true` | Handler early-return | Returns failed test count, skips expensive analysis |
-| `generate_weekly_regression_stability_report` | `count_only: true` | Handler early-return | Resolves builds, returns matched suite count without full report |
+| `adv_list_test_suites` | `count_only: true` | Pagination loop | Counts all suites via pageToken loop |
+| `adv_get_all_subsuites` | `count_only: true` | In-memory count | Loads all, returns descendant count |
+| `adv_get_tcm_test_suites_by_project` | `count_only: true` | Pagination loop | Counts suites via pageToken loop |
+| `adv_get_all_tcm_test_case_suites_by_project` | `count_only: true` | In-memory count | Counts all suites, skips hierarchy |
+| `adv_get_all_launches_for_project` | `count_only: true` | API `_meta.total` | Single cheap API call |
+| `adv_get_all_launches_with_filter` | `count_only: true` | API `_meta.total` | Single cheap API call with filters |
+| `adv_get_project_milestones` | `count_only: true` | API `_meta.total` / pagination | Uses API total for all/completed; paginates for incomplete/overdue |
+| `adv_list_test_runs` | `count_only: true` | Pagination loop | Counts test runs via pageToken loop with filters |
+| `adv_get_launch_test_summary` | `count_only: true` | Handler early-return | Returns total + per-status counts, skips session/JIRA resolution |
+| `adv_get_test_execution_history` | `count_only: true` | Handler early-return | Returns execution count + pass rate without formatting |
+| `adv_detailed_analyze_launch_failures` | `count_only: true` | Handler early-return | Returns failed test count, skips expensive analysis |
+| `adv_generate_weekly_regression_stability_report` | `count_only: true` | Handler early-return | Resolves builds, returns matched suite count without full report |
 
 **Why:** The Zebrunner Public API is cursor-based with no total count endpoint. E2E Prompt 3 (Automation Coverage Sustainability) needs **counts** across thousands of test cases, but `get_all=true` with `format=json` produces payloads exceeding the ~1MB MCP host limit. `count_only` solves this. The 11 new tools extend this to suites, launches, milestones, test runs, and analytical tools — enabling questions like "how many suites in MY_PROJECT?" without fetching all 1,189 suite objects.
 
@@ -893,9 +1597,9 @@ This prevents OOM and MCP 1MB errors even when the LLM forgets to use `count_onl
 
 ### TCM Execution History & Test Infrastructure
 
-#### New: TCM execution history on `get_test_case_by_key`
+#### New: TCM execution history on `adv_get_test_case_by_key`
 
-- **New parameter:** `include_execution_history` (boolean, default `false`) on the `get_test_case_by_key` tool. When enabled, fetches the last 10 TCM executions (manual + automated) via the Reporting API endpoint `GET /api/tcm/v1/test-cases/{id}/executions?projectId={projectId}`.
+- **New parameter:** `include_execution_history` (boolean, default `false`) on the `adv_get_test_case_by_key` tool. When enabled, fetches the last 10 TCM executions (manual + automated) via the Reporting API endpoint `GET /api/tcm/v1/test-cases/{id}/executions?projectId={projectId}`.
 - **Per execution:** Shows date, status (Passed/Failed/etc.), type (MANUAL/AUTOMATED), environment, and configurations (Platform, Build). Markdown format renders a summary table with pass rate.
 - **For json/dto formats:** Adds an `executionHistory` array to the response object.
 - **New client method:** `reportingClient.getTestCaseExecutions(testCaseId, projectId, limit)` with `TestCaseExecution` type.
@@ -920,7 +1624,7 @@ This prevents OOM and MCP 1MB errors even when the LLM forgets to use `count_onl
   - Show **display names** instead of raw API keys for custom fields (e.g., "Manual Only" instead of `manualOnly`)
   - **Order custom fields** by their configured `relativePosition` from the Zebrunner UI
 - **Validator upgrade:** `validateTestCase()` no longer hardcodes `testCase.customField?.manualOnly`. It dynamically discovers the "Manual Only" field from the fields layout metadata, with fallback to common key variants.
-- **Wired into tools:** `get_test_case_by_key`, `validate_test_case`, and `improve_test_case` all automatically fetch and pass fields layout.
+- **Wired into tools:** `adv_get_test_case_by_key`, `adv_validate_test_case`, and `adv_improve_test_case` all automatically fetch and pass fields layout.
 - **New types:** Exported `FieldsLayout` and `FieldLayoutItem` interfaces from `reporting-client.ts`.
 - **Files:** `src/api/reporting-client.ts`, `src/utils/formatter.ts`, `src/utils/test-case-validator.ts`, `src/server.ts`, `src/handlers/tools.ts`
 
@@ -939,7 +1643,7 @@ This prevents OOM and MCP 1MB errors even when the LLM forgets to use `count_onl
 
 ### Get Test Case by ID & Tool Enhancements
 
-#### Extended `get_test_case_by_key` — now accepts numeric IDs and Zebrunner URLs
+#### Extended `adv_get_test_case_by_key` — now accepts numeric IDs and Zebrunner URLs
 
 - **New capability:** The `case_key` parameter now accepts both test case keys (`PROJECT-29`) and numeric IDs (`86280`). Auto-detects format and routes to the correct API endpoint (`/test-cases/key:{key}` or `/test-cases/{id}`).
 - **URL parsing hints:** Tool description now guides the LLM to extract `project_key` and `caseId` from Zebrunner URLs like `https://example.zebrunner.com/projects/MY_PROJECT/test-cases?caseId=86280`.
@@ -985,22 +1689,22 @@ This release fixes 7 reported limitations and 1 newly discovered bug in TCM (Tes
 
 - **Problem:** No way to exclude deprecated, draft, or deleted test cases via server-side filtering. Client-side filtering after fetching wasted the 1000-item cap.
 - **Fix:** Added `exclude_deprecated`, `exclude_draft`, `exclude_deleted` parameters to 4 tools. These generate RQL conditions (`deprecated = false`, `draft = false`, `deleted = false`) confirmed working by API testing.
-- **Affected tools:** `get_all_tcm_test_cases_by_project`, `get_test_cases_advanced`, `get_test_cases_by_automation_state`, `get_test_case_by_filter`
+- **Affected tools:** `adv_get_all_tcm_test_cases_by_project`, `adv_get_test_cases_advanced`, `adv_get_test_cases_by_automation_state`, `adv_get_test_case_by_filter`
 - **Defaults:** `exclude_deleted` defaults to `true` (deleted TCs rarely wanted). Others default to `false` for backward compatibility.
 
 ### Remove 1000 Hard Cap (Fix 1)
 
-- **Problem:** `get_all_tcm_test_cases_by_project` enforced `.max(1000)` in schema, silently truncating results for large projects.
+- **Problem:** `adv_get_all_tcm_test_cases_by_project` enforced `.max(1000)` in schema, silently truncating results for large projects.
 - **Fix:** Raised max to 10,000 and default to 5,000. Added `was_truncated` and `has_more_pages` fields to response for transparency. Response now includes `total_fetched`, `filters_applied` metadata.
 
 ### Fix total_found and Add Pagination Support (Fix 3)
 
-- **Problem:** `get_test_cases_by_automation_state` reported `total_found: processedCases.length` (current page length), misleading users into thinking it was the total.
+- **Problem:** `adv_get_test_cases_by_automation_state` reported `total_found: processedCases.length` (current page length), misleading users into thinking it was the total.
 - **Fix:** Renamed to `page_count`, added `has_more_pages: boolean`, and added `get_all: boolean` parameter for auto-pagination through all pages.
 
 ### Improve Pagination Metadata (Fix 6)
 
-- **Problem:** `get_test_cases_advanced` response had no indication of whether more pages were available.
+- **Problem:** `adv_get_test_cases_advanced` response had no indication of whether more pages were available.
 - **Fix:** Added `page_count`, `has_more_pages`, and advisory `_notice` when more pages exist. Passes through `nextPageToken` for manual pagination.
 
 ### Date Filters Now Work (Fix 4) — Auto-resolved
@@ -1011,18 +1715,18 @@ This release fixes 7 reported limitations and 1 newly discovered bug in TCM (Tes
 
 | Tool | New Parameters |
 |------|----------------|
-| `get_all_tcm_test_cases_by_project` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted`, raised `max_results` to 10000 |
-| `get_test_cases_advanced` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted` |
-| `get_test_cases_by_automation_state` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted`, `get_all` |
-| `get_test_case_by_filter` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted` |
+| `adv_get_all_tcm_test_cases_by_project` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted`, raised `max_results` to 10000 |
+| `adv_get_test_cases_advanced` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted` |
+| `adv_get_test_cases_by_automation_state` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted`, `get_all` |
+| `adv_get_test_case_by_filter` | `exclude_deprecated`, `exclude_draft`, `exclude_deleted` |
 
 ### Response Schema Additions (non-breaking)
 
 | Tool | New Response Fields |
 |------|---------------------|
-| `get_all_tcm_test_cases_by_project` | `total_fetched`, `was_truncated`, `has_more_pages`, `filters_applied` |
-| `get_test_cases_by_automation_state` | `page_count`, `has_more_pages` (replaces misleading `total_found`) |
-| `get_test_cases_advanced` | `page_count`, `has_more_pages`, `_notice` |
+| `adv_get_all_tcm_test_cases_by_project` | `total_fetched`, `was_truncated`, `has_more_pages`, `filters_applied` |
+| `adv_get_test_cases_by_automation_state` | `page_count`, `has_more_pages` (replaces misleading `total_found`) |
+| `adv_get_test_cases_advanced` | `page_count`, `has_more_pages`, `_notice` |
 | All bulk list tools | `createdAt`, `createdBy`, `lastModifiedAt`, `lastModifiedBy`, `customField` on test case objects |
 
 ---
@@ -1031,7 +1735,7 @@ This release fixes 7 reported limitations and 1 newly discovered bug in TCM (Tes
 
 ### Configurable Duration Thresholds & Full Test Case Metrics
 
-This release improves the `analyze_regression_runtime` tool with configurable duration classification thresholds and comprehensive test case metrics alongside test metrics at every level.
+This release improves the `adv_analyze_regression_runtime` tool with configurable duration classification thresholds and comprehensive test case metrics alongside test metrics at every level.
 
 ### Configurable Test Duration Classification
 
@@ -1153,9 +1857,9 @@ When a test retries across devices (CI `retry > 0` or launch re-runs), the wall-
 
 #### Updated Tools (5 tools)
 
-- **`get_launch_test_summary`** — uses effective duration; adds `wallClockDurationSeconds`, `longestSessionDurationSeconds`, `sessionCount`, `sessions` breakdown per test
-- **`analyze_regression_runtime`** — classifies tests by effective duration (not wall-clock); tracks `testsWithRetries` and `totalRetryOverheadSeconds`
-- **`analyze_test_failure`** — shows "Effective Duration" vs "Total with N retries" with per-session device/platform info
+- **`adv_get_launch_test_summary`** — uses effective duration; adds `wallClockDurationSeconds`, `longestSessionDurationSeconds`, `sessionCount`, `sessions` breakdown per test
+- **`adv_analyze_regression_runtime`** — classifies tests by effective duration (not wall-clock); tracks `testsWithRetries` and `totalRetryOverheadSeconds`
+- **`adv_analyze_test_failure`** — shows "Effective Duration" vs "Total with N retries" with per-session device/platform info
 - **Jira ticket generation** — uses effective duration in Duration row; adds "Retries" row with session count and total cost
 - **Last-passed comparison** — compares using effective duration instead of inflated wall-clock span
 
@@ -1173,11 +1877,11 @@ When a test retries across devices (CI `retry > 0` or launch re-runs), the wall-
 
 ### Test Suite Updates & Documentation
 
-Comprehensive test and documentation refresh for v6.3.0 features, including the new `analyze_regression_runtime` tool and the Test vs Test Case distinction across all reporting tools.
+Comprehensive test and documentation refresh for v6.3.0 features, including the new `adv_analyze_regression_runtime` tool and the Test vs Test Case distinction across all reporting tools.
 
 #### Updated Tests
 
-- **`tests/helpers/tool-coverage-matrix.ts`** — Added `analyze_regression_runtime` to `TOOL_SMOKE_INPUTS` (52 tools total)
+- **`tests/helpers/tool-coverage-matrix.ts`** — Added `adv_analyze_regression_runtime` to `TOOL_SMOKE_INPUTS` (52 tools total)
 - **`tests/unit/tool-registry-coverage.test.ts`** — Updated tool count assertions from 51 → 52
 - **`tests/unit/launch-tools.test.ts`** — Added 3 new test suites:
   - **Launch Attempts Schema** — `LaunchAttemptItemSchema` and `LaunchAttemptsResponseSchema` validation (full, minimal, multi-attempt, empty)
@@ -1194,7 +1898,7 @@ Comprehensive test and documentation refresh for v6.3.0 features, including the 
 
 #### Documentation Updates
 
-- **`tools.json`** — Added `analyze_regression_runtime` entry (52 tools)
+- **`tools.json`** — Added `adv_analyze_regression_runtime` entry (52 tools)
 - **`TOOLS_CATALOG.md`** — Full tool documentation: description, terminology note, parameters, key metrics, 6 example prompts
 - **`README.md`** — Added tool to Launches/Reporting table; added `docs/TERMINOLOGY.md` reference in Feature Documentation
 - **`docs/TERMINOLOGY.md`** (new) — Comprehensive glossary:
@@ -1213,7 +1917,7 @@ Comprehensive test and documentation refresh for v6.3.0 features, including the 
 
 ## v6.3.0 (2026-03-24)
 
-### New Tool: `analyze_regression_runtime`
+### New Tool: `adv_analyze_regression_runtime`
 
 Comprehensive Regression Runtime Efficiency analysis tool for tracking test execution performance across teams (Android, iOS, Web).
 
@@ -1247,7 +1951,7 @@ Comprehensive Regression Runtime Efficiency analysis tool for tracking test exec
 ```
 
 ## v6.2.0 (2026-03-11)
-- Added new `about_mcp_tools` tool for all-tools summary and per-tool details with examples
+- Added new `adv_about_mcp_tools` tool for all-tools summary and per-tool details with examples
 - Added static approximate token usage estimation per tool in tool intelligence output
 - Added full 51-tool registry coverage tests (registration, schema key checks, and constraints)
 - Synced `tools.json`, `README.md`, and `TOOLS_CATALOG.md` with actual registered tools
@@ -1281,7 +1985,7 @@ Comprehensive Regression Runtime Efficiency analysis tool for tracking test exec
 
 ## v5.16.0 (2026-02-04) - Weekly Stability Report Enhancements
 
-### 🚀 Enhanced Tool: `generate_weekly_regression_stability_report`
+### 🚀 Enhanced Tool: `adv_generate_weekly_regression_stability_report`
 
 **Added linked issues section grouped by suite.**
 
@@ -1323,7 +2027,7 @@ The weekly stability report now includes linked issue keys from the current laun
 
 ## v5.15.1 (2026-02-04) - Weekly Regression Stability Report
 
-### 🚀 New Tool: `generate_weekly_regression_stability_report`
+### 🚀 New Tool: `adv_generate_weekly_regression_stability_report`
 
 **Generate a Jira-ready weekly stability snapshot across suites.**
 
@@ -1369,7 +2073,7 @@ This tool provides a high-level weekly regression report with pass rate, week-ov
 
 ## v5.15.0 (2025-12-08) - NEW TOOL: Feature-Based Test Case Aggregation
 
-### 🚀 New Tool: `aggregate_test_cases_by_feature`
+### 🚀 New Tool: `adv_aggregate_test_cases_by_feature`
 
 **Find ALL test cases related to a specific feature across the entire project.**
 
@@ -1390,7 +2094,7 @@ This powerful new tool searches through your test case repository to find and gr
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `project_key` | string | ✅ | - | Project key (e.g., 'MCPAND', 'MCP') |
+| `project_key` | string | ✅ | - | Project key (e.g., 'PROJ1', 'MCP') |
 | `feature_keyword` | string | ✅ | - | Feature keyword to search for |
 | `output_format` | enum | ❌ | `short` | Output format: detailed, short, dto, test_run_rules |
 | `tags_format` | enum | ❌ | `by_root_suite` | TAGS output: by_root_suite or single_line |
@@ -1408,7 +2112,7 @@ This powerful new tool searches through your test case repository to find and gr
 
 ```json
 {
-  "project_key": "MCPAND",
+  "project_key": "PROJ1",
   "feature_keyword": "payment",
   "output_format": "test_run_rules",
   "tags_format": "single_line"
@@ -1527,7 +2231,7 @@ TAGS=>featureSuiteId=456||featureSuiteId=789||featureSuiteId=1011
 
 ### 🚀 Performance Enhancement: Single-Call Bug Analysis
 
-- **ENHANCED: `get_bug_review` - Automatic Failure Detail Fetching**
+- **ENHANCED: `adv_get_bug_review` - Automatic Failure Detail Fetching**
   - **Problem**: Previously required 10+ separate tool calls with manual approval for each bug
   - **Solution**: New `include_failure_details` parameter fetches all details in a single call
 
@@ -1565,7 +2269,7 @@ TAGS=>featureSuiteId=456||featureSuiteId=789||featureSuiteId=1011
 
 ### 🐞 New Bug Analysis Tools
 
-- **📊 NEW TOOL: `get_bug_review`** - Comprehensive bug review with detailed failure analysis
+- **📊 NEW TOOL: `adv_get_bug_review`** - Comprehensive bug review with detailed failure analysis
   - View all bugs affecting the project with failure counts, defect links, and reproduction dates
   - Track bug history: first seen date and last reproduction date
   - Support for multiple time periods: Last 7/14/30/90 Days, Week, Month, Quarter
@@ -1575,7 +2279,7 @@ TAGS=>featureSuiteId=456||featureSuiteId=789||featureSuiteId=1011
   - Extracts and parses dashboard IDs and hashcodes for drill-down analysis
   - **SQL Widget**: Uses templateId 9 (Bug Review widget)
 
-- **🔬 NEW TOOL: `get_bug_failure_info`** - Deep dive into specific failure patterns
+- **🔬 NEW TOOL: `adv_get_bug_failure_info`** - Deep dive into specific failure patterns
   - Combines two SQL widgets for comprehensive failure analysis:
     - templateId 6 (Failure Info) - High-level summary with error/stability information
     - templateId 10 (Failure Details) - Individual test runs affected by the failure
@@ -1623,8 +2327,8 @@ TAGS=>featureSuiteId=456||featureSuiteId=789||featureSuiteId=1011
 ### 🔗 Workflow Integration
 
 These tools work together for comprehensive bug analysis:
-1. Use `get_bug_review` to get overview of all bugs with their hashcodes
-2. Use `get_bug_failure_info` with specific hashcode to drill down into failure details
+1. Use `adv_get_bug_review` to get overview of all bugs with their hashcodes
+2. Use `adv_get_bug_failure_info` with specific hashcode to drill down into failure details
 3. Both tools automatically convert HTML links to markdown for easy navigation
 
 ### ✅ Testing
@@ -1688,7 +2392,7 @@ https://s3.amazonaws.com/video.mp4 (existing pattern)
 ---
 
 ## v5.11.0 - NEW FEATURES: Test Execution History & Comparison with Last Passed
-- **📊 NEW TOOL: `get_test_execution_history`** - Track test execution trends across launches
+- **📊 NEW TOOL: `adv_get_test_execution_history`** - Track test execution trends across launches
   - View pass/fail history for any test
   - Identify when test started failing
   - Calculate pass rate and stability metrics
@@ -1696,7 +2400,7 @@ https://s3.amazonaws.com/video.mp4 (existing pattern)
   - **Special Detection**: Highlights when all recent executions failed (e.g., "Failed in all last 10 runs")
   - Output formats: Markdown table, JSON, or structured DTO
 
-- **🔄 ENHANCED: `analyze_test_failure` with Comparison Feature** - Compare current failure with last passed execution
+- **🔄 ENHANCED: `adv_analyze_test_failure` with Comparison Feature** - Compare current failure with last passed execution
   - **New Parameter**: `compareWithLastPassed` with granular control
     - Compare logs (error count, new errors detected)
     - Compare screenshots (count, availability for visual analysis)
@@ -1887,7 +2591,7 @@ compareWithLastPassed: {
 ### 🎓 Example Workflows
 
 **Workflow 1: Investigating New Failure**
-1. Get execution history: `get_test_execution_history`
+1. Get execution history: `adv_get_test_execution_history`
 2. If last passed execution exists → Analyze with comparison
 3. Review differences (logs, duration, environment)
 4. Determine if regression or environment issue
@@ -2499,21 +3203,21 @@ DEBUG=true                                    # Default: (not set) - use true fo
 
 ## v5.6.4
 - **🔥 CRITICAL FIX: URL Regression** - Fixed all incorrect test URLs from old pattern (`/tests/runs/.../results/...`) to correct pattern (`/projects/{projectKey}/automation-launches/{launchId}/tests/{testId}`)
-- **📊 NEW: Quick Reference Tables** - Added feature-grouped tables for critical and medium failures in `detailed_analyze_launch_failures`
+- **📊 NEW: Quick Reference Tables** - Added feature-grouped tables for critical and medium failures in `adv_detailed_analyze_launch_failures`
   - Tests automatically grouped by feature area (Search & Quick Log, Notifications, Meal Management, etc.)
   - Clean markdown tables with: Test (clickable), Stability %, Issue description, Evidence (video link)
   - Priority-based sections: 🔴 Critical (0-30%), 🟡 Medium (31-70%)
   - Perfect for sharing in Slack or team communications
 - **🔧 Fixed URLs in All Formats**:
-  - ✅ Individual test analysis (`analyze_test_failure`)
-  - ✅ Launch-wide analysis (`detailed_analyze_launch_failures`)
+  - ✅ Individual test analysis (`adv_analyze_test_failure`)
+  - ✅ Launch-wide analysis (`adv_detailed_analyze_launch_failures`)
   - ✅ JIRA format tickets
   - ✅ Summary reports
   - ✅ All links, recommendations, and similar failures sections
 
 ## v5.6.3
 - **🔥 MAJOR: Fixed Session Handling & Clickable Links in All Formats**
-- Enhanced `detailed_analyze_launch_failures` with comprehensive improvements:
+- Enhanced `adv_detailed_analyze_launch_failures` with comprehensive improvements:
   - **Session Sorting:** Failed sessions now display first, followed by successful ones (newest first within each status)
   - **Accurate Session Matching:** Videos and screenshots are correctly matched per session, not mixed between different executions
   - **Suite Information:** Test suite/test class now displayed in all formats (detailed, summary, jira)
@@ -2521,7 +3225,7 @@ DEBUG=true                                    # Default: (not set) - use true fo
   - **Clickable URLs:** All test names, test IDs, videos, screenshots, test cases, and launch links are now clickable
   - **Build Links:** If build field contains a URL, it's now clickable
   - **Enhanced Launch Header:** Displays test suite, collected devices from actual executions, and all metadata
-- Updated `analyze_test_failure` tool:
+- Updated `adv_analyze_test_failure` tool:
   - Sessions displayed with status indicators (❌ FAILED, ✅ PASSED, ⚠️ OTHER)
   - Multiple test execution sessions shown with proper status grouping
   - Suite/test class information added to executive summary
@@ -2543,7 +3247,7 @@ DEBUG=true                                    # Default: (not set) - use true fo
 
 ## v5.6.1
 - **🔗 Clickable URLs in Summary Reports** - All launch, test, and JIRA issue references now include clickable URLs
-- **📊 Enhanced Launch Test Summary** - Added launch details and URLs to `get_launch_test_summary` output
+- **📊 Enhanced Launch Test Summary** - Added launch details and URLs to `adv_get_launch_test_summary` output
 - **✨ Smart JIRA URL Resolution** - JIRA tickets in summaries now link to actual JIRA instances
 
 **What Changed:**
@@ -2849,7 +3553,7 @@ private async getAllSessionsWithArtifacts(
 1. **AI-Level URL Detection** ✅
    - **Pattern Recognition**: Claude automatically detects Zebrunner test and launch URLs
    - **Auto-Extraction**: Parses `projectKey`, `testRunId`, and `testId` from URLs
-   - **Smart Routing**: Calls `analyze_test_failure` for test URLs, `detailed_analyze_launch_failures` for launch URLs
+   - **Smart Routing**: Calls `adv_analyze_test_failure` for test URLs, `adv_detailed_analyze_launch_failures` for launch URLs
    - **No Manual Setup**: Works out of the box with existing MCP configuration
 
 2. **Supported URL Patterns** ✅
@@ -2858,7 +3562,7 @@ private async getAllSessionsWithArtifacts(
    ```
    https://workspace.zebrunner.com/projects/PROJECT/automation-launches/LAUNCH_ID/tests/TEST_ID
    ```
-   - Automatically calls `analyze_test_failure`
+   - Automatically calls `adv_analyze_test_failure`
    - Extracts: `projectKey`, `testRunId`, `testId`
    - Default params: All diagnostics enabled, videos, screenshots, AI analysis
 
@@ -2866,7 +3570,7 @@ private async getAllSessionsWithArtifacts(
    ```
    https://workspace.zebrunner.com/projects/PROJECT/automation-launches/LAUNCH_ID
    ```
-   - Automatically calls `detailed_analyze_launch_failures`
+   - Automatically calls `adv_detailed_analyze_launch_failures`
    - Extracts: `projectKey`, `testRunId`
    - Default params: Screenshot analysis enabled, comprehensive reporting
 
@@ -2896,7 +3600,7 @@ User: "Analyze https://your-workspace.zebrunner.com/projects/MCP/automation-laun
 Claude automatically:
 - Detects test URL pattern
 - Extracts: projectKey=MCP, testRunId=120911, testId=5455386
-- Calls analyze_test_failure with all defaults enabled
+- Calls adv_analyze_test_failure with all defaults enabled
 - Returns comprehensive failure analysis with videos and screenshots
 
 # Launch Analysis
@@ -2905,7 +3609,7 @@ User: "Check https://your-workspace.zebrunner.com/projects/MCP/automation-launch
 Claude automatically:
 - Detects launch URL pattern  
 - Extracts: projectKey=MCP, testRunId=120911
-- Calls detailed_analyze_launch_failures
+- Calls adv_detailed_analyze_launch_failures
 - Returns analysis of all failed tests without linked issues
 
 # With Overrides
@@ -2931,7 +3635,7 @@ Claude:
 
 When Claude detects a URL, these parameters are automatically used:
 
-**For Test URLs** (`analyze_test_failure`):
+**For Test URLs** (`adv_analyze_test_failure`):
 ```typescript
 {
   projectKey: "<extracted>",
@@ -2948,7 +3652,7 @@ When Claude detects a URL, these parameters are automatically used:
 }
 ```
 
-**For Launch URLs** (`detailed_analyze_launch_failures`):
+**For Launch URLs** (`adv_detailed_analyze_launch_failures`):
 ```typescript
 {
   projectKey: "<extracted>",
@@ -2980,8 +3684,8 @@ https://your-workspace.zebrunner.com/projects/MCP/automation-launches/120911/tes
   - Table of Contents updated
 
 ✅ **Tool Descriptions**
-  - `analyze_test_failure` - Added URL hint
-  - `detailed_analyze_launch_failures` - Added URL hint
+  - `adv_analyze_test_failure` - Added URL hint
+  - `adv_detailed_analyze_launch_failures` - Added URL hint
   - Both tools now mention auto-invocation capability
 
 **Files Modified:**
@@ -3034,7 +3738,7 @@ https://your-workspace.zebrunner.com/projects/MCP/automation-launches/120911/tes
    - **Fallback**: If URL resolution fails, leaves as plain text
 
 4. **Applied to Launch Analysis** ✅
-   - Integrated into `detailed_analyze_launch_failures` tool
+   - Integrated into `adv_detailed_analyze_launch_failures` tool
    - Test names with embedded IDs now automatically display clickable links
    - Works for both detailed and summary formats
 
@@ -3550,7 +4254,7 @@ h3. Links
 **Critical Fixes:**
 
 1. **Jira Format Now Works Properly** ✅
-   - **Problem**: `format: 'jira'` in `detailed_analyze_launch_failures` was producing empty "Unknown" results
+   - **Problem**: `format: 'jira'` in `adv_detailed_analyze_launch_failures` was producing empty "Unknown" results
    - **Root Cause**: Tool was not calling `analyzeTestFailureById` with deep analysis
    - **Solution**: New `generateJiraTicketsForLaunch` method that:
      - Calls `analyzeTestFailureById` with `format: 'jira'` for EACH test
@@ -3702,7 +4406,7 @@ getTestSessionsForTest(launchId, testId, projectId)
 - **Removed** placeholder text `'YOUR_PROJECT'` from pagination instructions
 - **Fixed** launch URLs to use proper format: `/projects/{projectKey}/automation-launches/{testRunId}`
 - **Added** `getProjectKey(projectId)` method to resolve project key from ID
-- **Enhanced** both `analyze_test_failure` and `detailed_analyze_launch_failures` to automatically resolve projectKey when only projectId is provided
+- **Enhanced** both `adv_analyze_test_failure` and `adv_detailed_analyze_launch_failures` to automatically resolve projectKey when only projectId is provided
 - **Updated** all test session URLs to: `/tests/runs/{testRunId}/results/{testId}`
 
 **Before:**
@@ -3726,7 +4430,7 @@ getTestSessionsForTest(launchId, testId, projectId)
 
 ## v5.2.2
 - **🎥 Video URL Resolution Fix** - Direct S3 URLs instead of proxy URLs
-- **🎫 Jira-Ready Ticket Format** for `analyze_test_failure` and `detailed_analyze_launch_failures`
+- **🎫 Jira-Ready Ticket Format** for `adv_analyze_test_failure` and `adv_detailed_analyze_launch_failures`
 
 **Video Link Fix**:
 - **Problem**: Video links were showing Zebrunner proxy URLs (`https://your-workspace.zebrunner.com/artifacts/esg-test-sessions/.../video?projectId=7`) instead of direct S3 URLs
@@ -3783,7 +4487,7 @@ getTestSessionsForTest(launchId, testId, projectId)
 
 ```typescript
 // Single test - Jira format
-analyze_test_failure({
+adv_analyze_test_failure({
   testId: 5451420,
   testRunId: 120806,
   projectKey: "MCP",
@@ -3791,7 +4495,7 @@ analyze_test_failure({
 })
 
 // Launch failures - Jira format
-detailed_analyze_launch_failures({
+adv_detailed_analyze_launch_failures({
   testRunId: 120814,
   projectKey: "MCP",
   format: "jira"
@@ -3816,7 +4520,7 @@ detailed_analyze_launch_failures({
 
 
 ## v5.1.1
-- **🧠 Intelligent Deep Analysis Enhancement** for `detailed_analyze_launch_failures`
+- **🧠 Intelligent Deep Analysis Enhancement** for `adv_detailed_analyze_launch_failures`
 
 **Problem Solved**: Tool provided basic summary requiring manual follow-up questions and multiple tool calls to get comprehensive analysis.
 
@@ -3924,16 +4628,16 @@ detailed_analyze_launch_failures({
 
 **Enhanced Tools:**
 
-1. **`analyze_test_failure`** - Enhanced with integrated screenshot analysis
+1. **`adv_analyze_test_failure`** - Enhanced with integrated screenshot analysis
    - **New Parameter**: `analyzeScreenshotsWithAI: boolean` - Automatically download and analyze screenshots
    - **New Parameter**: `screenshotAnalysisType: 'basic' | 'detailed'` - Control analysis depth
    - Screenshots now analyzed inline with expandable details
    - Claude Vision analysis embedded directly in failure reports
-   - No need to manually call `analyze_screenshot` separately
+   - No need to manually call `adv_analyze_screenshot` separately
 
 **New Tools:**
 
-2. **`detailed_analyze_launch_failures`** - 🆕 Intelligent launch-wide failure analysis
+2. **`adv_detailed_analyze_launch_failures`** - 🆕 Intelligent launch-wide failure analysis
    - **Smart Filtering by Default**: Analyzes only tests WITHOUT linked Jira issues (use `filterType: 'all'` to include all)
    - **Smart Default Behavior**: Analyzes ALL tests if ≤10, otherwise first 10 automatically
    - **No Confirmation Interrupts**: Starts analysis immediately
@@ -3945,24 +4649,24 @@ detailed_analyze_launch_failures({
    - **Optional Screenshot Analysis**: Apply AI analysis to all test failures
    - **Flexible Output**: Detailed (full reports) or summary (key info only)
 
-**Key Features of `detailed_analyze_launch_failures`:**
+**Key Features of `adv_detailed_analyze_launch_failures`:**
 ```typescript
 // Simple call - analyzes tests WITHOUT linked issues (default)
 // Analyzes first 10 if > 10 tests, all if ≤ 10
-detailed_analyze_launch_failures({
+adv_detailed_analyze_launch_failures({
   testRunId: 120806,
   projectKey: "MCP"
 })
 
 // To analyze ALL failed tests (including those with linked issues)
-detailed_analyze_launch_failures({
+adv_detailed_analyze_launch_failures({
   testRunId: 120806,
   projectKey: "MCP",
   filterType: "all"  // Include tests with Jira tickets
 })
 
 // With other options
-detailed_analyze_launch_failures({
+adv_detailed_analyze_launch_failures({
   testRunId: 120806,
   projectKey: "MCP",
   filterType: "without_issues",  // Explicit (this is default)
@@ -4019,13 +4723,13 @@ detailed_analyze_launch_failures({
 
 **New Tools:**
 
-1. **`download_test_screenshot`** - Download protected screenshots with authentication
+1. **`adv_download_test_screenshot`** - Download protected screenshots with authentication
    - Automatic authentication using existing Zebrunner token
    - Supports both full URLs and relative `/files/` paths
    - Returns image metadata (dimensions, format, size)
    - Optional base64 encoding
 
-2. **`analyze_screenshot`** - Comprehensive visual analysis
+2. **`adv_analyze_screenshot`** - Comprehensive visual analysis
    - **Basic Analysis**: Image metadata, dimensions, device detection
    - **OCR Text Extraction**: Extract visible text using Tesseract.js (optional)
    - **UI Element Detection**: Empty states, loading indicators, error dialogs, navigation
@@ -4033,7 +4737,7 @@ detailed_analyze_launch_failures({
    - No separate Anthropic API key required (uses Claude Desktop/Code)
 
 **Enhanced Tools:**
-- **`analyze_test_failure`** - Now includes screenshot analysis suggestions
+- **`adv_analyze_test_failure`** - Now includes screenshot analysis suggestions
 
 **Technical Implementation:**
 - Added `sharp` for fast image processing
@@ -4070,7 +4774,7 @@ detailed_analyze_launch_failures({
 
 
 ## v4.9.1
-- Added `analyze_test_failure` tool to main server.ts (was only in server-with-reporting.ts)
+- Added `adv_analyze_test_failure` tool to main server.ts (was only in server-with-reporting.ts)
 - Fixed missing tool registration ensuring all users can access deep test failure analysis
 - Added automation priorities management tools with improved error handling, enhanced async operations, better logging
 
@@ -4078,7 +4782,7 @@ detailed_analyze_launch_failures({
 ## v4.9.0
 - Added Deep Test Failure Analysis Tool (2025-11-03)
 
-**New Feature**: `analyze_test_failure` - Comprehensive forensic analysis of failed tests
+**New Feature**: `adv_analyze_test_failure` - Comprehensive forensic analysis of failed tests
 
 **Problem Solved**: Manual test failure investigation taking 15-20 minutes per failure, requiring multiple clicks through UI, log files, and screenshots.
 
@@ -4107,14 +4811,14 @@ detailed_analyze_launch_failures({
 **Usage Examples:**
 ```typescript
 // Detailed analysis (default)
-analyze_test_failure({
+adv_analyze_test_failure({
   testId: 5451420,
   testRunId: 120806,
   projectKey: "MCP"
 })
 
 // Quick summary
-analyze_test_failure({
+adv_analyze_test_failure({
   testId: 5451420,
   testRunId: 120806,
   projectKey: "MCP",
@@ -4122,7 +4826,7 @@ analyze_test_failure({
 })
 
 // Analysis without similar failures
-analyze_test_failure({
+adv_analyze_test_failure({
   testId: 5451420,
   testRunId: 120806,
   projectKey: "MCP",
@@ -4152,9 +4856,9 @@ analyze_test_failure({
 ## v4.8.188
 - Added Lightweight Launch Test Summary Tool (2025-10-15)
 
-**New Feature**: `get_launch_test_summary` - Token-optimized launch test analysis
+**New Feature**: `adv_get_launch_test_summary` - Token-optimized launch test analysis
 
-**Problem Solved**: `get_launch_details` was returning 185K tokens, exceeding 25K limit
+**Problem Solved**: `adv_get_launch_details` was returning 185K tokens, exceeding 25K limit
 
 **Solution**: Flexible tool with multiple modes:
 - **Summary-only mode**: ~1-2K tokens (statistics + top 20 unstable + issues)
@@ -4173,13 +4877,13 @@ analyze_test_failure({
 **Usage Examples:**
 ```typescript
 // Recommended: Get first 10 tests (~3K tokens)
-get_launch_test_summary({ projectKey: "MCP", launchId: 119783, limit: 10 })
+adv_get_launch_test_summary({ projectKey: "MCP", launchId: 119783, limit: 10 })
 
 // Ultra lightweight: Summary only (~1K tokens)
-get_launch_test_summary({ projectKey: "MCP", launchId: 119783, summaryOnly: true })
+adv_get_launch_test_summary({ projectKey: "MCP", launchId: 119783, summaryOnly: true })
 
 // Get first 5 with full details
-get_launch_test_summary({
+adv_get_launch_test_summary({
   projectKey: "MCP",
   launchId: 119783,
   limit: 5,
@@ -4191,12 +4895,12 @@ get_launch_test_summary({
 **Files Modified:**
 - `src/api/reporting-client.ts` - Added `getAllTestRuns()`
 - `src/handlers/reporting-tools.ts` - Added configurable `getLaunchTestSummary()`
-- `src/server.ts` - Registered `get_launch_test_summary` tool with new parameters
+- `src/server.ts` - Registered `adv_get_launch_test_summary` tool with new parameters
 - `docs/LAUNCH_TEST_SUMMARY_TOOL.md` - Updated documentation
 
 ## v4.7.185 - Fixed Get Launch Details Feature (2025-10-15)
 
-**Issue:** The `get_launch_details` tool was failing due to API data type mismatches in Zod schemas.
+**Issue:** The `adv_get_launch_details` tool was failing due to API data type mismatches in Zod schemas.
 
 **Root Cause:**
 - API sometimes returns numeric fields (timestamps, test counts) as strings instead of numbers

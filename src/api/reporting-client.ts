@@ -29,6 +29,12 @@ import {
   JiraIntegrationsResponseSchema,
   LaunchAttemptsResponse,
   LaunchAttemptsResponseSchema,
+  RerunLaunchResponse,
+  RerunLaunchResponseSchema,
+  LaunchJobParametersResponse,
+  LaunchJobParametersResponseSchema,
+  StartLaunchBuildResponse,
+  StartLaunchBuildResponseSchema,
   ZebrunnerReportingError,
   ZebrunnerReportingAuthError,
   ZebrunnerReportingNotFoundError
@@ -72,7 +78,7 @@ export interface TestCaseExecution {
   automationLaunchId: number | null;
   automationExecutionId: number | null;
   attachments: any[];
-  environment: { id: number; key: string; name: string } | null;
+  environment: { id: number; key?: string; name: string } | null;
   configurations: { groupId: number; groupName: string; optionId: number; optionName: string }[];
   userId: number;
 }
@@ -798,13 +804,101 @@ export class ZebrunnerReportingClient {
 
   /**
    * Get TCM test case change history (audit log).
-   * Endpoint: GET /api/tcm/v1/test-cases/{testCaseId}/changes?projectId={projectId}&maxPageSize={maxPageSize}
+   * Endpoint: GET /api/tcm/v1/test-cases/{testCaseId}/changes?projectId={projectId}&maxPageSize={n}
+   *
+   * TCM rejects maxPageSize=100 (HTTP 400 → MCP showed history: []).
+   * Some tenants also reject values above ~20; cap each page and paginate with pageToken.
+   * Override cap via TCM_CHANGES_MAX_PAGE_SIZE env (1–100). On HTTP 400, falls back to smaller sizes.
    */
-  async getTestCaseChanges(testCaseId: number, projectId: number, maxPageSize: number = 20): Promise<any> {
-    const url = `/api/tcm/v1/test-cases/${testCaseId}/changes?projectId=${projectId}&maxPageSize=${maxPageSize}`;
-    const response = await this.makeAuthenticatedRequest<any>('GET', url);
-    const data = response.data?.data || response.data || response;
-    return data;
+  static readonly TCM_CHANGES_MAX_PAGE_SIZE = 20;
+
+  private static readonly TCM_CHANGES_PAGE_SIZE_FALLBACKS = [20, 10, 5, 1] as const;
+
+  private resolveTcmChangesPageSizeCap(): number {
+    const raw = process.env.TCM_CHANGES_MAX_PAGE_SIZE?.trim();
+    if (raw) {
+      const n = parseInt(raw, 10);
+      if (Number.isFinite(n) && n >= 1 && n <= 100) return n;
+    }
+    return ZebrunnerReportingClient.TCM_CHANGES_MAX_PAGE_SIZE;
+  }
+
+  private nextSmallerTcmPageSizeCap(current: number): number | null {
+    const fallbacks = ZebrunnerReportingClient.TCM_CHANGES_PAGE_SIZE_FALLBACKS;
+    const idx = fallbacks.indexOf(current as (typeof fallbacks)[number]);
+    if (idx >= 0) {
+      return idx < fallbacks.length - 1 ? fallbacks[idx + 1]! : null;
+    }
+    const next = Math.floor(current / 2);
+    return next >= 1 && next < current ? next : null;
+  }
+
+  private async fetchTcmChangesPage(url: string, maxRetries = 3): Promise<any> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await this.makeAuthenticatedRequest<any>('GET', url);
+      } catch (error) {
+        lastError = error;
+        if (
+          error instanceof ZebrunnerReportingError &&
+          error.statusCode === 429 &&
+          attempt < maxRetries
+        ) {
+          const delayMs = 1000 * Math.pow(2, attempt);
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
+  }
+
+  async getTestCaseChanges(testCaseId: number, projectId: number, maxResults: number = 20): Promise<any> {
+    const target = Math.max(1, maxResults);
+    const collected: unknown[] = [];
+    let pageToken = '';
+    let pageSizeCap = this.resolveTcmChangesPageSizeCap();
+
+    while (collected.length < target) {
+      const pageSize = Math.min(pageSizeCap, target - collected.length);
+      let url = `/api/tcm/v1/test-cases/${testCaseId}/changes?projectId=${projectId}&maxPageSize=${pageSize}`;
+      if (pageToken) {
+        url += `&pageToken=${encodeURIComponent(pageToken)}`;
+      }
+
+      let response: any;
+      try {
+        response = await this.fetchTcmChangesPage(url);
+      } catch (error) {
+        if (error instanceof ZebrunnerReportingError && error.statusCode === 400) {
+          const smaller = this.nextSmallerTcmPageSizeCap(pageSizeCap);
+          if (smaller != null) {
+            if (this.config.debug) {
+              console.error(
+                `[ZebrunnerReportingClient] TCM /changes maxPageSize=${pageSize} rejected (400); ` +
+                `retrying with cap ${smaller}`,
+              );
+            }
+            pageSizeCap = smaller;
+            continue;
+          }
+        }
+        throw error;
+      }
+
+      const data = response.data?.data || response.data || response;
+      const items: unknown[] = Array.isArray(data?.items) ? data.items : [];
+      collected.push(...items);
+      const next = data?._meta?.nextPageToken || data?.meta?.nextPageToken || '';
+      if (!next || items.length === 0) {
+        break;
+      }
+      pageToken = String(next);
+    }
+
+    return { items: collected.slice(0, target) };
   }
 
   /**
@@ -857,6 +951,83 @@ export class ZebrunnerReportingClient {
       return LaunchesResponseSchema.parse(launchesData);
     } catch (error) {
       throw new ZebrunnerReportingError(`Failed to parse launches data: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  /**
+   * Rerun failed/aborted tests for a launch via Reporting API.
+   * Requires IAM permission reporting:test-runs:rerun.
+   */
+  async rerunLaunchFailures(
+    launchId: number,
+    projectId: number,
+    options?: { rerunFailures?: boolean }
+  ): Promise<RerunLaunchResponse> {
+    const rerunFailures = options?.rerunFailures !== false;
+    const url = `/api/reporting/v1/launches/${launchId}:rerun?projectId=${projectId}&rerunFailures=${rerunFailures}`;
+
+    if (this.config.debug) {
+      console.error(`[ZebrunnerReportingClient] Rerunning failures for launch ${launchId} (projectId=${projectId})`);
+    }
+
+    const response = await this.makeAuthenticatedRequest<any>('POST', url);
+    const data = response.data ?? response;
+
+    try {
+      return RerunLaunchResponseSchema.parse(data);
+    } catch {
+      return data as RerunLaunchResponse;
+    }
+  }
+
+  /**
+   * Get CI job parameters for a launch (Jenkins Build Now dialog defaults).
+   * Not available for Launch Launchers.
+   */
+  async getLaunchJobParameters(
+    launchId: number,
+    projectId: number
+  ): Promise<LaunchJobParametersResponse> {
+    const url = `/api/reporting/v1/launches/${launchId}/job/parameters?projectId=${projectId}`;
+
+    if (this.config.debug) {
+      console.error(`[ZebrunnerReportingClient] Fetching job parameters for launch ${launchId}`);
+    }
+
+    const response = await this.makeAuthenticatedRequest<any>('GET', url);
+    const data = response.data ?? response;
+
+    try {
+      return LaunchJobParametersResponseSchema.parse(data);
+    } catch (error) {
+      throw new ZebrunnerReportingError(
+        `Failed to parse job parameters: ${error instanceof Error ? error.message : error}`
+      );
+    }
+  }
+
+  /**
+   * Trigger a new CI build from a template launch (Jenkins Build Now).
+   * Requires Jenkins integration — not supported for Launch Launchers.
+   */
+  async startLaunchBuild(
+    launchId: number,
+    projectId: number,
+    payload: Record<string, string | boolean>
+  ): Promise<StartLaunchBuildResponse> {
+    const url = `/api/reporting/v1/launches/${launchId}/job:build?projectId=${projectId}`;
+
+    if (this.config.debug) {
+      console.error(`[ZebrunnerReportingClient] Starting build for launch ${launchId} (projectId=${projectId})`);
+    }
+
+    const response = await this.makeAuthenticatedRequest<any>('POST', url, payload);
+    const data = response.data ?? response;
+
+    try {
+      return StartLaunchBuildResponseSchema.parse(data);
+    } catch {
+      return data as StartLaunchBuildResponse;
     }
   }
 
@@ -1048,4 +1219,60 @@ export class ZebrunnerReportingClient {
     const jiraBaseUrl = await this.resolveJiraBaseUrl(projectId, jiraBaseUrlOverride);
     return `${jiraBaseUrl}/browse/${issueKey}`;
   }
+
+  /**
+   * Widget template catalog (TAM + TCM metadata).
+   * GET /api/reporting/v1/widget-templates
+   */
+  async getWidgetTemplates(): Promise<WidgetTemplateCatalogItem[]> {
+    const response = await this.makeAuthenticatedRequest<any>('GET', '/api/reporting/v1/widget-templates');
+    const data = response.data?.items ?? response.data ?? response;
+    const items = Array.isArray(data) ? data : (data.items ?? []);
+    return items as WidgetTemplateCatalogItem[];
+  }
+
+  /**
+   * TCM dashboard widget content.
+   * POST /api/tcm/v1/widgets/{systemName}/content:get?projectId={id}
+   */
+  async getTcmWidgetContent<T = unknown>(
+    systemName: string,
+    projectId: number,
+    filters: object,
+  ): Promise<T> {
+    const url = `/api/tcm/v1/widgets/${encodeURIComponent(systemName)}/content:get?projectId=${projectId}`;
+    const response = await this.makeAuthenticatedRequest<any>('POST', url, { filters });
+    return (response.data?.data ?? response.data ?? response) as T;
+  }
+
+  /**
+   * Test case distribution by field (template 37780 / test-cases-distribution-by-field).
+   */
+  async getTestCaseDistributionByField(
+    projectId: number,
+    fieldFilter: { field: { systemFieldDataType?: string; customFieldId?: number } },
+    testSuiteIds?: number[],
+  ): Promise<{ label: string; value: number }[]> {
+    const filters: Record<string, unknown> = { field: fieldFilter.field };
+    if (testSuiteIds && testSuiteIds.length > 0) {
+      filters.testSuiteIds = testSuiteIds;
+    }
+    const data = await this.getTcmWidgetContent<{ items?: { label: string; value: number }[] }>(
+      'test-cases-distribution-by-field',
+      projectId,
+      filters,
+    );
+    return data?.items ?? [];
+  }
+}
+
+/** Widget template catalog entry from GET /api/reporting/v1/widget-templates */
+export interface WidgetTemplateCatalogItem {
+  id: number;
+  name: string;
+  systemName: string;
+  source: string;
+  type?: string;
+  feature?: string;
+  paramsConfig?: Record<string, unknown>;
 }

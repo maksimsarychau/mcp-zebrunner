@@ -2,9 +2,130 @@ import { OutputFormat } from "../types/api.js";
 import { ZebrunnerTestCase, ZebrunnerTestSuite, ZebrunnerTestRun, ZebrunnerTestResultResponse } from "../types/core.js";
 import type { FieldsLayout, FieldLayoutItem, TestCaseExecution } from "../api/reporting-client.js";
 
+/** Detail level for read-tool responses. */
+export type DetailLevel = 'summary' | 'full';
+
+/** Top-level fields kept by the test-case summary projection. */
+const SUMMARY_TESTCASE_FIELDS = [
+  'id',
+  'key',
+  'title',
+  'priority',
+  'automationState',
+  'deprecated',
+  'webUrl',
+] as const;
+
+/** Fields commonly requested on bulk read tools (for unknown-key warnings). */
+const KNOWN_TESTCASE_FIELD_KEYS = new Set<string>([
+  ...SUMMARY_TESTCASE_FIELDS,
+  'history',
+  'rootSuiteId',
+  'testSuite',
+  'draft',
+  'deleted',
+  'description',
+  'createdAt',
+  'lastModifiedAt',
+  'createdBy',
+  'lastModifiedBy',
+  'steps',
+  'customField',
+]);
+
+export interface TestCaseProjectionHints {
+  includeHistory?: boolean;
+  includeRootSuite?: boolean;
+}
+
+/**
+ * Merge explicit `fields` with flags that imply extra keys (history, rootSuiteId).
+ * Returns warnings for unknown allow-list keys and auto-inclusions.
+ */
+export function mergeTestCaseProjectionFields(
+  fields: string[] | undefined,
+  detail: DetailLevel,
+  hints: TestCaseProjectionHints = {},
+): { effectiveFields: string[] | undefined; warnings: string[] } {
+  const warnings: string[] = [];
+
+  if (fields && fields.length > 0) {
+    const effectiveFields: string[] = [...fields];
+    for (const key of fields) {
+      if (!KNOWN_TESTCASE_FIELD_KEYS.has(key)) {
+        warnings.push(`Unknown field "${key}" in fields allow-list — omitted unless present on each test case`);
+      }
+    }
+    if (hints.includeHistory && !effectiveFields.includes('history')) {
+      effectiveFields.push('history');
+      warnings.push('Auto-included "history" because include_history=true (fields allow-list would have dropped it)');
+    }
+    if (hints.includeRootSuite && !effectiveFields.includes('rootSuiteId')) {
+      effectiveFields.push('rootSuiteId');
+      warnings.push('Auto-included "rootSuiteId" because include_root_suite=true');
+    }
+    return { effectiveFields, warnings };
+  }
+
+  if (detail !== 'summary') {
+    return { effectiveFields: undefined, warnings };
+  }
+
+  const effectiveFields: string[] = [...SUMMARY_TESTCASE_FIELDS];
+  if (hints.includeRootSuite) effectiveFields.push('rootSuiteId');
+  if (hints.includeHistory) effectiveFields.push('history');
+  return { effectiveFields, warnings };
+}
+
+/** Top-level fields kept by the suite summary projection. */
+const SUMMARY_SUITE_FIELDS = [
+  'id',
+  'title',
+  'name',
+  'parentSuiteId',
+  'rootSuiteId',
+  'testCasesCount',
+  'webUrl',
+] as const;
+
+function pickFields<T extends Record<string, unknown>>(obj: T, keys: readonly string[]): Partial<T> {
+  const out: Partial<T> = {};
+  for (const k of keys) {
+    if (obj != null && Object.prototype.hasOwnProperty.call(obj, k)) {
+      (out as Record<string, unknown>)[k] = obj[k];
+    }
+  }
+  return out;
+}
+
+/**
+ * Project a test case (or array) to a detail level / explicit field set.
+ * `fields` (when non-empty) wins over `detail`.
+ */
+export function projectTestCases<T>(data: T, detail: DetailLevel, fields?: string[]): T {
+  const keys = fields && fields.length > 0 ? fields : detail === 'summary' ? SUMMARY_TESTCASE_FIELDS : null;
+  if (!keys) return data;
+  const projectOne = (tc: unknown) => (tc && typeof tc === 'object' ? pickFields(tc as Record<string, unknown>, keys) : tc);
+  return (Array.isArray(data) ? data.map(projectOne) : projectOne(data)) as T;
+}
+
+/** Project a suite (or array) — same contract as {@link projectTestCases}. */
+export function projectSuites<T>(data: T, detail: DetailLevel, fields?: string[]): T {
+  const keys = fields && fields.length > 0 ? fields : detail === 'summary' ? SUMMARY_SUITE_FIELDS : null;
+  if (!keys) return data;
+  const projectOne = (s: unknown) => (s && typeof s === 'object' ? pickFields(s as Record<string, unknown>, keys) : s);
+  return (Array.isArray(data) ? data.map(projectOne) : projectOne(data)) as T;
+}
+
 /**
  * Utility class for formatting output in different formats
  */
+/** Serialize formatted output to a string (handles dto returning raw objects). */
+export function serializeFormattedOutput(data: unknown, format: OutputFormat): string {
+  const formatted = FormatProcessor.format(data, format);
+  return typeof formatted === 'string' ? formatted : JSON.stringify(formatted, null, 2);
+}
+
 export class FormatProcessor {
   /**
    * Format data according to specified output format
@@ -13,10 +134,12 @@ export class FormatProcessor {
     switch (format) {
       case 'dto':
         return data;
+      case 'compact':
+        return JSON.stringify(data) as T & string;
       case 'json':
-        return JSON.stringify(data, null, 2) as any;
+        return JSON.stringify(data, null, 2) as T & string;
       case 'string':
-        return this.convertToReadableString(data, fieldsLayout) as any;
+        return this.convertToReadableString(data, fieldsLayout) as T & string;
       default:
         return data;
     }

@@ -2,40 +2,46 @@ name: Claude Code Review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 jobs:
-  # Claude review runs only after tests pass
   claude-review:
-    if: ${{ !github.event.pull_request.draft }}  # Skip draft PRs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     permissions:
       contents: read
       pull-requests: write
-      issues: read
+      issues: write
       id-token: write
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v5
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Run Claude Code Review
-        uses: anthropics/claude-code-action@beta
+        uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          timeout_minutes: "60"
-          
-          direct_prompt: |
+          # Use workflow token — avoids OIDC GitHub App exchange (401 unless Claude App installed)
+          # and ensures comments post when this workflow file is in the PR diff.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Visible tracking comment + full PR context (diff, files, comments) like v0.x agent mode.
+          track_progress: true
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
             You are a senior TypeScript/Node.js engineer reviewing this MCP (Model Context Protocol) server for Zebrunner integration.
-            
+
             **Context:**
             - This is a TypeScript MCP server that integrates with Zebrunner TCM and Reporting APIs
             - It provides tools for test case management, failure analysis, video/screenshot analysis
             - Security is critical - we handle authentication tokens and file system access
-            
+
             **Review Focus:**
             1. **Security**: Validate input sanitization, path traversal prevention, credential handling, API security
             2. **TypeScript Quality**: Check types, interfaces, generics, async/await patterns, error handling
@@ -43,21 +49,33 @@ jobs:
             4. **Code Quality**: Assess maintainability, readability, performance, edge cases
             5. **Business Logic**: Identify edge cases not covered by tests, potential race conditions
             6. **MCP Compliance**: Ensure tool schemas match implementation, proper resource handling
-            
-            **Exclude from review:**
+
+            **Exclude from review (skip reading):**
             - Files in `dist/` (compiled output)
             - Files in `node_modules/` (dependencies)
-            - Files in `tests/` (test files)
-            
+            - Generated bundles: `src/generated/tool-intel-bundle.json`, `.integrity-signature`
+            - Pure doc-only changes unless they contradict code
+
+            **Efficiency (stay within turn budget):**
+            - Start with `gh pr view` and `gh pr diff` for overview — do NOT open every file individually
+            - Prioritize `src/`, `scripts/`, `.github/` over docs-only paths
+            - Limit inline comments to top HIGH/MEDIUM issues (max 8); put the rest in the summary
+            - Post the PR summary comment early, then add inline comments only if turns remain
+
             **Output:**
+            - Always post a review summary comment on this PR (even if you also leave inline comments)
             - Summarize changes succinctly
             - Highlight critical security issues (if any)
             - Identify bugs or edge cases
             - Suggest specific improvements with priority (HIGH/MEDIUM/LOW)
             - Focus on actionable feedback
-            
+
             Provide a detailed but concise review with clear recommendations.
+          claude_args: |
+            --model claude-sonnet-5
+            --max-turns 50
+            --disallowedTools WebSearch,WebFetch
 
       - name: Review Summary
-        run: | 
+        run: |
           echo "✅ Claude review posted for PR: ${{ github.event.pull_request.html_url }}"

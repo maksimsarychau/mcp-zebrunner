@@ -19,7 +19,7 @@ function getProjectRoot() {
 }
 
 function extractServerTools(serverSource: string): string[] {
-  const regex = /server\.registerTool\(\s*"([^"]+)"/g;
+  const regex = /server\.registerTool\(\s*['"]([^'"]+)['"]/g;
   const tools: string[] = [];
   let match: RegExpExecArray | null;
   while ((match = regex.exec(serverSource)) !== null) {
@@ -28,55 +28,85 @@ function extractServerTools(serverSource: string): string[] {
   return tools;
 }
 
-describe("Tool Registry Coverage (60 tools)", () => {
+function extractAllRegisteredTools(root: string): string[] {
+    const files = [
+    path.join(root, "src", "server.ts"),
+    path.join(root, "src", "handlers", "widget-hub-tools.ts"),
+    path.join(root, "src", "handlers", "widget-authoring-trend-tool.ts"),
+  ];
+  return files.flatMap(f => extractServerTools(fs.readFileSync(f, "utf-8")));
+}
+
+function extractHandlerModuleTools(root: string): string[] {
+  const handlerFiles = [
+    path.join(root, "src", "handlers", "scaffold-test-case-tool.ts"),
+    path.join(root, "src", "handlers", "analyze-test-impact-tool.ts"),
+    path.join(root, "src", "handlers", "find-field-history-changes-tool.ts"),
+    path.join(root, "src", "handlers", "build-field-history-index-tool.ts"),
+    path.join(root, "src", "handlers", "prepare-jira-automation-plan-tool.ts"),
+  ];
+  return handlerFiles.flatMap((f) => extractServerTools(fs.readFileSync(f, "utf-8")));
+}
+
+describe("Tool Registry Coverage (73 inline tools)", () => {
   it("ensures every registered server tool has smoke coverage metadata", () => {
     const root = getProjectRoot();
-    const serverSource = fs.readFileSync(path.join(root, "src", "server.ts"), "utf-8");
-    const serverTools = extractServerTools(serverSource);
+    const serverTools = extractAllRegisteredTools(root);
 
-    assert.equal(serverTools.length, 60, "server.ts should register exactly 60 tools");
-    assert.equal(new Set(serverTools).size, 60, "all registered tools should be unique");
+    assert.equal(serverTools.length, 73, "registered tools should total exactly 73");
+    assert.equal(new Set(serverTools).size, 73, "all registered tools should be unique");
 
     const coverageKeys = Object.keys(TOOL_SMOKE_INPUTS);
-    assert.equal(coverageKeys.length, 60, "smoke coverage map should include 60 tools");
+    assert.equal(coverageKeys.length, 73, "smoke coverage map should include 73 tools");
 
-    const missingCoverage = serverTools.filter(tool => !(tool in TOOL_SMOKE_INPUTS));
+    const missingCoverage = serverTools.filter(tool => !( `adv_${tool}` in TOOL_SMOKE_INPUTS));
     assert.deepEqual(missingCoverage, [], `missing smoke coverage for: ${missingCoverage.join(", ")}`);
 
-    const extraCoverage = coverageKeys.filter(tool => !serverTools.includes(tool));
+    const advServerTools = serverTools.map(t => `adv_${t}`);
+    const extraCoverage = coverageKeys.filter(tool => !advServerTools.includes(tool));
     assert.deepEqual(extraCoverage, [], `coverage has unknown tools: ${extraCoverage.join(", ")}`);
   });
 
   it("ensures tools.json stays in sync with server registrations", () => {
     const root = getProjectRoot();
-    const serverSource = fs.readFileSync(path.join(root, "src", "server.ts"), "utf-8");
-    const serverTools = extractServerTools(serverSource).sort();
+    // The scaffold wizard lives in its own DI module (shared config/handler style)
+    // and is not part of the inline-registration smoke/annotation coverage above,
+    // but it IS a real registered tool documented in tools.json — include it here.
+    const handlerModuleTools = extractHandlerModuleTools(root);
+    const serverTools = [...extractAllRegisteredTools(root), ...handlerModuleTools].map((t) => `adv_${t}`).sort();
     const toolsCatalog = JSON.parse(fs.readFileSync(path.join(root, "tools.json"), "utf-8")) as Array<{ name: string }>;
     const toolsJsonNames = toolsCatalog.map(t => t.name).sort();
 
     assert.deepEqual(
       toolsJsonNames,
       serverTools,
-      "tools.json names must exactly match server.tool registrations"
+      "tools.json names must match adv_<server registration> names"
     );
   });
 });
 
 describe("Critical Tool Intelligence Checks", () => {
-  it("loads snapshot and includes newly added about tool", () => {
+  it("loads snapshot and includes newly added about tool under adv_ form", () => {
     const snapshot = loadToolIntelSnapshot();
     assert.ok(snapshot.mcpVersion && snapshot.mcpVersion !== "unknown", "snapshot should include MCP version");
     assert.ok(snapshot.tools.length >= 54, "tool intel snapshot should include all tools");
-    assert.ok(snapshot.tools.some(tool => tool.name === "about_mcp_tools"), "about_mcp_tools should be present in snapshot");
+    assert.ok(
+      snapshot.tools.some(tool => tool.name === "adv_about_mcp_tools"),
+      "adv_about_mcp_tools should be present in snapshot (v9.0.0 adv_ prefix is mandatory)"
+    );
   });
 
-  it("provides non-empty token estimates for critical tools", () => {
+  it("provides non-empty token estimates for critical tools (both adv_ and legacy forms)", () => {
     const critical = [
+      "adv_analyze_test_failure",
+      "adv_detailed_analyze_launch_failures",
+      "adv_analyze_test_execution_video",
+      "adv_generate_weekly_regression_stability_report",
+      "adv_about_mcp_tools",
+      // legacy-name lookups still resolve thanks to tokenEstimateForTool's
+      // automatic adv_ prefix stripping, in case prompts pass the old form.
       "analyze_test_failure",
-      "detailed_analyze_launch_failures",
-      "analyze_test_execution_video",
-      "generate_weekly_regression_stability_report",
-      "about_mcp_tools"
+      "about_mcp_tools",
     ];
     for (const tool of critical) {
       const estimate = tokenEstimateForTool(tool);
@@ -109,7 +139,7 @@ describe("Critical Tool Intelligence Checks", () => {
 
   it("includes MCP version in tool-detail output", () => {
     const snapshot = loadToolIntelSnapshot();
-    const markdown = markdownForToolDetails(snapshot, "about_mcp_tools", {
+    const markdown = markdownForToolDetails(snapshot, "adv_about_mcp_tools", {
       includeExamples: true,
       includeTokenEstimates: true,
       includeRoleBenefits: true
@@ -120,22 +150,28 @@ describe("Critical Tool Intelligence Checks", () => {
 
 // ── Tool Annotations Coverage ─────────────────────────────────────────────────
 
-describe("Tool Annotations Coverage (60 tools)", () => {
+describe("Tool Annotations Coverage (73 inline tools)", () => {
   const root = getProjectRoot();
-  const serverSource = fs.readFileSync(path.join(root, "src", "server.ts"), "utf-8");
+  const registrationSource = [
+    fs.readFileSync(path.join(root, "src", "server.ts"), "utf-8"),
+    fs.readFileSync(path.join(root, "src", "handlers", "widget-hub-tools.ts"), "utf-8"),
+    fs.readFileSync(path.join(root, "src", "handlers", "widget-authoring-trend-tool.ts"), "utf-8"),
+  ].join("\n");
 
   const MUTATION_TOOLS = new Set([
     "create_test_suite",
     "update_test_suite",
     "manage_test_run",
     "import_launch_results_to_test_run",
+    "rerun_launch_failures",
+    "start_launch",
     "create_test_case",
     "update_test_case",
   ]);
 
   function extractAnnotationsForTool(source: string, toolName: string): Record<string, boolean> | null {
     const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`server\\.registerTool\\(\\s*"${escaped}"[\\s\\S]*?annotations:\\s*\\{([^}]+)\\}`, "m");
+    const re = new RegExp(`server\\.registerTool\\(\\s*['"]${escaped}['"][\\s\\S]*?annotations:\\s*\\{([^}]+)\\}`, "m");
     const match = source.match(re);
     if (!match) return null;
     const block = match[1];
@@ -148,29 +184,29 @@ describe("Tool Annotations Coverage (60 tools)", () => {
   }
 
   it("every registered tool has annotations", () => {
-    const toolsRegex = /server\.registerTool\(\s*\n\s*"([^"]+)"/g;
+    const toolsRegex = /server\.registerTool\(\s*[\n\s]*['"]([^'"]+)['"]/g;
     let match: RegExpExecArray | null;
     const allTools: string[] = [];
-    while ((match = toolsRegex.exec(serverSource)) !== null) {
+    while ((match = toolsRegex.exec(registrationSource)) !== null) {
       allTools.push(match[1]);
     }
-    assert.equal(allTools.length, 60, "should have 60 registered tools");
+    assert.equal(allTools.length, 73, "should have 73 registered tools");
 
     const missing: string[] = [];
     for (const tool of allTools) {
-      const annotations = extractAnnotationsForTool(serverSource, tool);
+      const annotations = extractAnnotationsForTool(registrationSource, tool);
       if (!annotations) missing.push(tool);
     }
     assert.deepEqual(missing, [], `tools missing annotations: ${missing.join(", ")}`);
   });
 
-  it("all 54 read-only tools have readOnlyHint: true", () => {
-    const toolsRegex = /server\.registerTool\(\s*\n\s*"([^"]+)"/g;
+  it("all 56 read-only tools have readOnlyHint: true", () => {
+    const toolsRegex = /server\.registerTool\(\s*[\n\s]*['"]([^'"]+)['"]/g;
     let match: RegExpExecArray | null;
     const errors: string[] = [];
-    while ((match = toolsRegex.exec(serverSource)) !== null) {
+    while ((match = toolsRegex.exec(registrationSource)) !== null) {
       if (MUTATION_TOOLS.has(match[1])) continue;
-      const annotations = extractAnnotationsForTool(serverSource, match[1]);
+      const annotations = extractAnnotationsForTool(registrationSource, match[1]);
       if (!annotations || annotations.readOnlyHint !== true) {
         errors.push(match[1]);
       }
@@ -178,21 +214,21 @@ describe("Tool Annotations Coverage (60 tools)", () => {
     assert.deepEqual(errors, [], `read-only tools missing readOnlyHint: true: ${errors.join(", ")}`);
   });
 
-  it("all 6 mutation tools have readOnlyHint: false", () => {
+  it("all 8 mutation tools have readOnlyHint: false", () => {
     for (const tool of MUTATION_TOOLS) {
-      const annotations = extractAnnotationsForTool(serverSource, tool);
+      const annotations = extractAnnotationsForTool(registrationSource, tool);
       assert.ok(annotations, `${tool} should have annotations`);
       assert.equal(annotations!.readOnlyHint, false, `${tool} should have readOnlyHint: false`);
     }
   });
 
   it("all read-only tools have destructiveHint: false and idempotentHint: true", () => {
-    const toolsRegex = /server\.registerTool\(\s*\n\s*"([^"]+)"/g;
+    const toolsRegex = /server\.registerTool\(\s*[\n\s]*['"]([^'"]+)['"]/g;
     let match: RegExpExecArray | null;
     const errors: string[] = [];
-    while ((match = toolsRegex.exec(serverSource)) !== null) {
+    while ((match = toolsRegex.exec(registrationSource)) !== null) {
       if (MUTATION_TOOLS.has(match[1])) continue;
-      const annotations = extractAnnotationsForTool(serverSource, match[1]);
+      const annotations = extractAnnotationsForTool(registrationSource, match[1]);
       if (!annotations) continue;
       if (annotations.destructiveHint !== false) errors.push(`${match[1]}: destructiveHint should be false`);
       if (annotations.idempotentHint !== true) errors.push(`${match[1]}: idempotentHint should be true`);
@@ -202,16 +238,30 @@ describe("Tool Annotations Coverage (60 tools)", () => {
 
   it("update_test_suite and update_test_case have idempotentHint: true", () => {
     for (const tool of ["update_test_suite", "update_test_case"]) {
-      const annotations = extractAnnotationsForTool(serverSource, tool);
+      const annotations = extractAnnotationsForTool(registrationSource, tool);
       assert.ok(annotations, `${tool} should have annotations`);
       assert.equal(annotations!.idempotentHint, true, `${tool} should be idempotent (PUT/PATCH)`);
     }
   });
 
   it("import_launch_results_to_test_run has destructiveHint: true", () => {
-    const annotations = extractAnnotationsForTool(serverSource, "import_launch_results_to_test_run");
+    const annotations = extractAnnotationsForTool(registrationSource, "import_launch_results_to_test_run");
     assert.ok(annotations);
     assert.equal(annotations!.destructiveHint, true, "import tool should be destructive (overrides results)");
+  });
+
+  it("rerun_launch_failures has destructiveHint: true", () => {
+    const annotations = extractAnnotationsForTool(registrationSource, "rerun_launch_failures");
+    assert.ok(annotations);
+    assert.equal(annotations!.destructiveHint, true, "rerun tool should be destructive (triggers CI)");
+    assert.equal(annotations!.idempotentHint, false, "rerun tool should not be idempotent");
+  });
+
+  it("start_launch has destructiveHint: true", () => {
+    const annotations = extractAnnotationsForTool(registrationSource, "start_launch");
+    assert.ok(annotations);
+    assert.equal(annotations!.destructiveHint, true, "start_launch should be destructive (triggers CI)");
+    assert.equal(annotations!.idempotentHint, false, "start_launch should not be idempotent");
   });
 });
 
@@ -230,6 +280,18 @@ describe("about_mcp_tools summary includes prompts and resources", () => {
     assert.ok(summary.includes(`Total tools:`), "summary should include tool count");
   });
 
+  it("summary Total tools is non-zero (regression for npm/Docker)", () => {
+    const snapshot = loadToolIntelSnapshot();
+    assert.ok(snapshot.tools.length >= 65, "snapshot should include all tools");
+    const summary = markdownForAllTools(snapshot, {
+      includeExamples: true,
+      includeTokenEstimates: true,
+      includeRoleBenefits: true,
+    });
+    const match = summary.match(/Total tools: (\d+)/);
+    assert.ok(match && Number(match[1]) >= 65, "summary should report non-zero tool count");
+  });
+
   it("about_mcp_tools schema includes all 4 modes", () => {
     const root = getProjectRoot();
     const source = fs.readFileSync(path.join(root, "src", "server.ts"), "utf-8");
@@ -244,7 +306,7 @@ describe("markdownForPrompts formatting", () => {
   const md = markdownForPrompts(prompts, "7.2.2");
 
   it("includes header and version", () => {
-    assert.ok(md.includes("# Zebrunner MCP Prompts"));
+    assert.ok(md.includes("# Advanced Zebrunner MCP — Prompts"));
     assert.ok(md.includes("MCP version: 7.2.2"));
   });
 
@@ -275,7 +337,7 @@ describe("markdownForResources formatting", () => {
   const md = markdownForResources(resources, "7.2.2");
 
   it("includes header and version", () => {
-    assert.ok(md.includes("# Zebrunner MCP Resources"));
+    assert.ok(md.includes("# Advanced Zebrunner MCP — Resources"));
     assert.ok(md.includes("MCP version: 7.2.2"));
   });
 

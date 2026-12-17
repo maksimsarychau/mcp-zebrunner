@@ -1,6 +1,6 @@
 # MCP Resources & Prompts Guide
 
-This guide covers two MCP features that complement the existing 60 tools:
+This guide covers two MCP features that complement the existing **79** `adv_*` tools (`tools.json`):
 
 - **Resources** (`@` menu) — read-only reference data injected into the conversation context
 - **Prompts** (`/` commands) — pre-built, tested workflow instructions that guide the AI through multi-tool orchestrations
@@ -102,7 +102,7 @@ These resources are always available and require no parameters. They return hard
 
 #### `zebrunner://reports/types` — Report Types
 
-Lists the 6 report types available in the `generate_report` tool with descriptions, parameters, default values, and usage examples.
+Lists the 6 report types available in the `adv_generate_report` tool with descriptions, parameters, default values, and usage examples.
 
 **When to use:** Before generating a report, to see which types exist and what parameters they accept.
 
@@ -121,7 +121,7 @@ AI:   There are 6 report types available:
       6. release_readiness — Go/No-Go recommendation
       
       You can combine multiple types in one call, e.g.:
-      generate_report({ report_types: ["coverage", "pass_rate"], projects: ["android", "ios"] })
+      adv_generate_report({ report_types: ["coverage", "pass_rate"], projects: ["android", "ios"] })
 ```
 
 #### `zebrunner://periods` — Time Periods
@@ -144,9 +144,9 @@ Documents 5 format parameter families used across tools, with valid values per f
 
 | Family | Values | Used By |
 |--------|--------|---------|
-| data | `dto`, `json`, `string`, `markdown` | 18 TCM tools |
-| data_simple | `dto`, `json`, `string` | 6 tools |
-| raw_formatted | `raw`, `formatted` | 11 reporting tools |
+| data | `dto`, `json`, `compact`, `string`, `markdown` | TCM tools (test cases, suites) |
+| data_simple | `dto`, `json`, `string` | 5 tools |
+| raw_formatted | `raw`, `formatted`, `compact` | Launch listing tools |
 | verbosity | `detailed`, `summary`, `jira` | 3 failure tools |
 | metadata | `json`, `markdown` | 2 tools |
 
@@ -314,6 +314,12 @@ Runs a 5-check Go/No-Go assessment: pass rate, unresolved failures, runtime degr
 
 Builds per-suite automation coverage tables with TOTAL and TOTAL REGRESSION summary rows. Handles the "Manual Only" detection complexity (automation state vs custom field) automatically.
 
+#### `/regression-summary`
+
+**Parameters:** `project`, `milestone?`, `build?`, `previous_milestone?`
+
+Analyzes regression test results for a milestone or build: aggregated pass/fail summary, new bugs (vs previous milestone), top bugs, bugs per suite, and slowest tests. Guides the LLM to call `adv_regression_results_analyzer` with correct parameters and auto-detect `previous_milestone` when omitted.
+
 ### Analysis Prompts
 
 These prompts guide the AI through focused analysis workflows using 2-4 tools.
@@ -329,6 +335,51 @@ Three-step quality review: fetch test case details, validate against quality sta
 **Parameters:** `project` (single project key)
 
 Post-regression failure triage: finds the latest launch, identifies failures without linked Jira issues, performs root cause analysis on the top 3-5 failures, and recommends actions.
+
+#### `/relaunch-regression-failures`
+
+**Parameters:** `projects` (comma-separated), `milestone?`, `build?`, `period?` (set to `last_7_days` for rolling 7-day window)
+
+Discovers failed launches and reruns failures via `adv_rerun_launch_failures` with preview/confirm. Supports two discovery modes:
+
+- **Milestone/build** — filter launches by milestone and/or build query
+- **Last 7 days** — paginate all launches and filter client-side on `startedAt` (rolling window, not calendar week)
+
+**Always excludes launches matching `relaunchFailures.excludeLaunchNamePatterns`** from [zebrunner-config.json](../zebrunner-config.json) (default: `"Performance"`). Uses batch rerun when exclusion-safe; otherwise reruns filtered launch IDs one at a time. Cap: `relaunchFailures.maxLaunchesPerPlatform` per platform (default 50).
+
+> **Configure for your projects:** Edit `relaunchFailures` in `zebrunner-config.json` — see [Project-specific automation configuration](#project-specific-automation-configuration). Non-PROJ users can set `"excludeLaunchNamePatterns": []`.
+
+**Best for:** Re-running regression failures after a milestone run or weekly failure cleanup across platforms.
+
+#### `/feature-scoped-launch`
+
+**Parameters:** `project`, `feature` (required), `suite_name?`, `suite_path?`, `build?`, `locale?`, `template_query?`
+
+End-to-end workflow: find tests matching a feature keyword, group by root suite, build `test_run_rules` TAGS filters, preview **adv_start_launch** (Jenkins Build Now) per root suite, and trigger after user approval.
+
+- **Optional suite scope** — `suite_name` or `suite_path` limits discovery; omit to search the whole project
+- **One launch per root suite** — separate TAGS filter, preview, and confirm for each
+- **Dynamic suite_path** — resolved from prompt args, recent launches (`includeJobParameters`), or by asking the user
+
+**Example:** *Find all Water tests in Minimal Acceptance and run them on build 50977* (agent may ask for `suite_path` if not provided)
+
+**Best for:** Targeted feature validation runs without executing an entire regression suite.
+
+#### `/jira-automation-plan`
+
+**Parameters:** `suite_url` (required) — Zebrunner suite link (`.../projects/<KEY>/test-cases?suiteId=<id>`)
+
+End-to-end workflow for QAT-style automation intake: **adv_prepare_jira_automation_plan** (grouping, automation states, Analytics split, `caseId` links) → Atlassian MCP JQL dedup per subtask → preview → user approval → create parent/subtask issues in the Jira project from the plan (`jiraAutomationPlan.targetProject` in zebrunner-config.json, default QAS).
+
+- **Requires Atlassian MCP** for Jira; this Zebrunner server does not read or write Jira.
+- **Preview gate** — no Jira creates until the user approves the plan table.
+- **Assignee/reporter** — set only when the user provides them; otherwise Jira project defaults.
+
+**Example:** *Create QAS automation tasks for suite https://example.zebrunner.com/projects/PROJ/test-cases?suiteId=42*
+
+**Best for:** Turning a Zebrunner feature suite into Jira parent tasks + one subtask per in-scope manual test case.
+
+**Cursor / Claude Code skill:** copy [docs/skills/zebrunner-jira-automation-plan-SKILL.md](skills/zebrunner-jira-automation-plan-SKILL.md) to `.cursor/skills/zebrunner-jira-automation-plan/SKILL.md`.
 
 #### `/flaky-review`
 
@@ -376,9 +427,68 @@ Generates a comprehensive project health card: suite structure, coverage metrics
 
 **Parameters:** *(none)*
 
-Shows tool usage metrics for the current MCP session by calling `about_mcp_tools` with `mode: "metrics"`. Displays per-tool call counts, average/min/max durations, response sizes, and error counts.
+Shows tool usage metrics for the current MCP session by calling `adv_about_mcp_tools` with `mode: "metrics"`. Displays per-tool call counts, average/min/max durations, response sizes, error counts, and a **format/detail breakdown** (which `format` and `detail` combinations drove response size). Optional `metrics_reset: true` clears stats after the report. For per-call timing on a single response, pass `include_call_metrics: true` on that tool or set `MCP_INLINE_METRICS=true` on the server.
 
 **Best for:** Debugging performance, understanding session activity, and verifying tool behavior.
+
+---
+
+## Project-specific automation configuration
+
+Several launch workflows read **`zebrunner-config.json`** at runtime. Customize this file (or `ZEBRUNNER_CONFIG_JSON`) so rules match **your** projects — the shipped defaults target PROJ Jenkins automation and are safe to disable or replace.
+
+| Config block | Used by | Scope |
+|--------------|---------|-------|
+| `localeTestRunRules` | `adv_start_launch` preview | Only projects listed in `projectKeys`, only when locale ≠ `en_US` |
+| `relaunchFailures` | `/relaunch-regression-failures` prompt | All projects; patterns are launch-name filters, not project keys |
+
+`/feature-scoped-launch` does **not** use zebrunner-config for suite paths — it resolves Jenkins `suite_path` from prompt args, recent launches, or by asking the user.
+
+### `localeTestRunRules` (Build Now / non-English locales)
+
+When `enabled: true` and the target project key is in `projectKeys`, `adv_start_launch` preview for a non-`en_US` locale will:
+
+1. **Warn** that configured `enUsOnlyFeatureSuites` should be excluded via `test_run_rules`
+2. **Discover** matching TCM feature suites by name
+3. **Auto-merge** missing `NOT_TAGS=>featureSuiteId=...;;` into `test_run_rules` before confirm
+
+Projects **not** in `projectKeys` (e.g. `MCP` on a demo instance) are unaffected — no extra API calls, no warnings.
+
+```json
+"localeTestRunRules": {
+  "enabled": true,
+  "projectKeys": ["PROJ-1", "PROJ-2", "PROJ-3"],
+  "enUsOnlyFeatureSuites": ["Plans", "Workout Routines", "Recipe Discovery"],
+  "suiteNameMatch": "includes"
+}
+```
+
+Set `"enabled": false` for deployments that do not use locale-specific Jenkins parameters.
+
+### `relaunchFailures` (batch failure rerun)
+
+The `/relaunch-regression-failures` prompt embeds these values so the agent knows which launches to skip and the batch cap:
+
+```json
+"relaunchFailures": {
+  "excludeLaunchNamePatterns": ["Performance"],
+  "maxLaunchesPerPlatform": 50
+}
+```
+
+- **`excludeLaunchNamePatterns`** — case-insensitive substring match on launch **name** (not suite path). Use `[]` if nothing should be excluded.
+- **`maxLaunchesPerPlatform`** — aligns with `adv_rerun_launch_failures` `max_launches` in prompt workflows.
+
+`adv_rerun_launch_failures` tool description cross-links this block; the tool itself does not re-read patterns at runtime (the prompt orchestrates discovery + filtering).
+
+### Non-PROJ / multi-tenant checklist
+
+1. Set `projectAliases` and other keys in your local `zebrunner-config.json` (map short prompt names to Zebrunner keys like `MCP` / `PROJ1`; see README).
+2. Set `localeTestRunRules.enabled` to `false` **or** replace `projectKeys` / `enUsOnlyFeatureSuites` with your suite names.
+3. Adjust `relaunchFailures.excludeLaunchNamePatterns` for your launch naming (or `[]`).
+4. Override via `ZEBRUNNER_CONFIG_JSON` in Docker/K8s without editing the repo file.
+
+Full key reference: [README — Instance Configuration File](../README.md#project-specific-automation-rules-localetestrunrules--relaunchfailures).
 
 ---
 
@@ -466,10 +576,16 @@ The AI knows exactly which custom fields and automation states exist, avoiding t
 | `/executive-dashboard` | E2E | `projects` | Yes | 5-section standup-ready report |
 | `/release-readiness` | E2E | `project`, `milestone?` | Yes | Go/No-Go assessment |
 | `/suite-coverage` | E2E | `projects` | Yes | Per-suite coverage tables |
+| `/regression-summary` | E2E | `project`, `milestone?`, `build?`, `previous_milestone?` | Yes | Regression results overview, new bugs, top bugs, slowest tests |
 | `/review-test-case` | Analysis | `case_key` | Yes | Validate + improve workflow |
 | `/launch-triage` | Analysis | `project` | Yes | Post-regression failure triage |
+| `/relaunch-regression-failures` | Analysis | `projects`, `milestone?`, `build?`, `period?` | Yes | Batch-rerun failed launches (uses relaunchFailures config) |
+| `/feature-scoped-launch` | Analysis | `project`, `feature`, `suite_name?`, `suite_path?`, `build?`, `locale?`, `template_query?` | Yes | Feature keyword → test_run_rules → Build Now per root suite |
+| `/jira-automation-plan` | Analysis | `suite_url` | Yes | Suite URL → Zebrunner plan + Atlassian dedup/create (preview gate) |
 | `/flaky-review` | Analysis | `project` | Yes | Flaky test detection + plan |
 | `/find-duplicates` | Analysis | `project`, `suite_id?` | Yes | Structural + semantic duplicates |
+| `/test-impact` | Analysis | `project?`, `repository_slug?`, `pr_url?`, `pr_urls?` | Yes | PR/code-change test impact via `adv_analyze_test_impact` — client reads git/gh/GitHub MCP locally; multi-PR via `change_batches` |
+| `/test-impact-period` | Analysis | `repo?`, `since?`, `until?`, `pr_state?`, `max_prs?`, `project?`, `repository_slug?` | Yes | List PRs in a date window client-side, build `change_batches`, single impact call |
 | `/daily-qa-standup` | Role | `projects` | Yes | Daily standup summary |
 | `/automation-gaps` | Role | `projects` | Yes | Automation backlog prioritization |
 | `/project-overview` | Role | `project` | Yes | Comprehensive project health card |
@@ -483,18 +599,18 @@ The AI knows exactly which custom fields and automation states exist, avoiding t
 
 ```
 src/
-  resources.ts       # ResourceCache class + registerResources() — 13 resources
-  prompts.ts         # Prompt builders + registerPrompts() — 14 prompts
+  resources.ts       # ResourceCache class + registerResources() — 15 resources
+  prompts.ts         # Prompt builders + registerPrompts() — 22 prompts
   server.ts          # Wires resources and prompts: registerResources(server, deps) + registerPrompts(server)
 
 tests/
   unit/
     resource-registry.test.ts   # 24 tests: registration coverage, content validation, cache
-    prompt-registry.test.ts     # 64 tests: registration coverage, content validation, hygiene
+    prompt-registry.test.ts     # 64+ tests: registration coverage, content validation, hygiene
   eval/
     eval-prompts.ts             # 4 resource-aware eval prompts (category: "resource")
   helpers/
-    tool-coverage-matrix.ts     # RESOURCE_MANIFEST (13 entries) + PROMPT_MANIFEST (13 entries)
+    tool-coverage-matrix.ts     # RESOURCE_MANIFEST (14 entries) + PROMPT_MANIFEST (17 entries)
 
 docs/
   TEST_PROMPTS.md               # Sections 14 (Resources) and 15 (Prompts) — manual test scenarios
@@ -635,4 +751,4 @@ The test suite validates:
 
 ---
 
-*Last Updated: April 2026*
+*Last Updated: v9.4.5 - November 2026 (tool inventory now 79 `adv_*` tools; resources/prompts unchanged)*

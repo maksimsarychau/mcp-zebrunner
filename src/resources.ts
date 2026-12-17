@@ -81,7 +81,7 @@ export function buildReportTypesContent(): object {
         sections: ["pass_rate", "runtime", "coverage", "bugs", "milestones", "flaky"],
         outputs: ["Markdown summary", "PNG charts per section", "Self-contained HTML dashboard"],
         optional_params: ["sections", "top_bugs_limit", "milestone", "targets"],
-        example: 'generate_report({ report_types: ["quality_dashboard"], projects: ["android", "ios"], period: "Last 30 Days" })',
+        example: 'adv_generate_report({ report_types: ["quality_dashboard"], projects: ["android", "ios"], period: "Last 30 Days" })',
       },
       {
         name: "coverage",
@@ -90,7 +90,7 @@ export function buildReportTypesContent(): object {
         outputs: ["Markdown table per project", "TOTAL and TOTAL REGRESSION summary rows"],
         optional_params: ["exclude_suite_patterns"],
         default_exclude_patterns: ["MA", "Minimal Acceptance", "Critical", "Performance"],
-        example: 'generate_report({ report_types: ["coverage"], projects: ["android", "ios", "web"] })',
+        example: 'adv_generate_report({ report_types: ["coverage"], projects: ["android", "ios", "web"] })',
       },
       {
         name: "pass_rate",
@@ -99,7 +99,7 @@ export function buildReportTypesContent(): object {
         outputs: ["Markdown table", "PNG chart", "Target status indicators"],
         optional_params: ["milestone", "targets"],
         default_targets: { android: 90, ios: 90, web: 65 },
-        example: 'generate_report({ report_types: ["pass_rate"], projects: ["android", "ios", "web"], milestone: "25.40.0" })',
+        example: 'adv_generate_report({ report_types: ["pass_rate"], projects: ["android", "ios", "web"], milestone: "25.40.0" })',
       },
       {
         name: "runtime_efficiency",
@@ -108,7 +108,7 @@ export function buildReportTypesContent(): object {
         outputs: ["Current metrics table", "Delta table (if previous_milestone set)", "Degradation alerts"],
         optional_params: ["milestone", "previous_milestone"],
         metrics: ["avg runtime per test", "avg runtime per test case", "WRI", "duration distribution (short/medium/long)"],
-        example: 'generate_report({ report_types: ["runtime_efficiency"], projects: ["android"], milestone: "25.40.0", previous_milestone: "25.39.0" })',
+        example: 'adv_generate_report({ report_types: ["runtime_efficiency"], projects: ["android"], milestone: "25.40.0", previous_milestone: "25.39.0" })',
       },
       {
         name: "executive_dashboard",
@@ -116,7 +116,7 @@ export function buildReportTypesContent(): object {
         description: "Standup-ready combined report with pass rate, runtime, top bugs, coverage, and flaky tests",
         outputs: ["Markdown summary", "PNG charts", "HTML dashboard"],
         optional_params: ["milestone", "top_bugs_limit", "targets"],
-        example: 'generate_report({ report_types: ["executive_dashboard"], projects: ["android", "ios", "web"] })',
+        example: 'adv_generate_report({ report_types: ["executive_dashboard"], projects: ["android", "ios", "web"] })',
       },
       {
         name: "release_readiness",
@@ -125,7 +125,7 @@ export function buildReportTypesContent(): object {
         checks: ["pass_rate vs target", "unresolved failures", "runtime degradation", "automation coverage", "defect density"],
         outputs: ["Per-check status table", "Go/No-Go recommendation with evidence"],
         optional_params: ["milestone", "previous_milestone", "targets"],
-        example: 'generate_report({ report_types: ["release_readiness"], projects: ["android"], milestone: "25.40.0", previous_milestone: "25.39.0" })',
+        example: 'adv_generate_report({ report_types: ["release_readiness"], projects: ["android"], milestone: "25.40.0", previous_milestone: "25.39.0" })',
       },
     ],
     shared_params: {
@@ -150,16 +150,23 @@ export function buildPeriodsContent(): object {
 
   return {
     periods,
+    period_modes: {
+      preset: "Use period enum (ALL_PERIODS) — default, backward compatible",
+      absolute: "period_start_date + period_end_date (YYYY-MM-DD) on widget tools; widget_period_* on generate_report",
+      dynamic: "Structured period_dynamic_* anchors/offsets or raw period_*_expression strings",
+    },
     used_by: [
-      { tool: "generate_report", default: "Last 30 Days" },
-      { tool: "get_platform_results_by_period", default: "Last 7 Days" },
-      { tool: "get_top_bugs", default: "Last 7 Days" },
-      { tool: "get_bug_review", default: "Last 7 Days" },
-      { tool: "get_bug_failure_info", default: "Last 14 Days" },
+      { tool: "adv_generate_report", default: "Last 30 Days" },
+      { tool: "adv_get_platform_results_by_period", default: "Last 7 Days" },
+      { tool: "adv_get_top_bugs", default: "Last 7 Days" },
+      { tool: "adv_get_bug_review", default: "Last 7 Days" },
+      { tool: "adv_get_bug_failure_info", default: "Last 14 Days" },
     ],
     tips: [
       "Period values are case-sensitive — use 'Last 30 Days', not 'last 30 days'",
       "Use 'Total' for all-time data (maps to ~10 years)",
+      "Widget tools support period_mode: preset | absolute | dynamic (see docs/TEST_PROMPTS.md §18 and change-logs v9.2.2+)",
+      "adv_generate_report: widget_period_* affects pass_rate/bugs only; flaky/runtime still use period enum",
     ],
   };
 }
@@ -181,14 +188,14 @@ export function buildChartOptionsContent(): object {
       { value: "line", description: "Line chart — good for trends over time" },
     ],
     supported_tools: [
-      "get_launch_details", "get_launch_test_summary",
-      "generate_weekly_regression_stability_report", "get_launch_summary",
-      "analyze_regression_runtime", "find_flaky_tests",
-      "get_test_execution_history", "detailed_analyze_launch_failures",
-      "get_all_launches_for_project", "get_all_launches_with_filter",
-      "get_platform_results_by_period", "get_top_bugs", "get_bug_review",
-      "list_test_runs", "get_test_run_by_id", "list_test_run_test_cases",
-      "aggregate_test_cases_by_feature",
+      "adv_get_launch_details", "adv_get_launch_test_summary",
+      "adv_generate_weekly_regression_stability_report", "adv_get_launch_summary",
+      "adv_analyze_regression_runtime", "adv_find_flaky_tests",
+      "adv_get_test_execution_history", "adv_detailed_analyze_launch_failures",
+      "adv_get_all_launches_for_project", "adv_get_all_launches_with_filter",
+      "adv_get_platform_results_by_period", "adv_get_top_bugs", "adv_get_bug_review",
+      "adv_list_test_runs", "adv_get_test_run_by_id", "adv_list_test_run_test_cases",
+      "adv_aggregate_test_cases_by_feature",
     ],
     tips: [
       "Use chart: 'png' for inline images in Claude Desktop",
@@ -198,31 +205,120 @@ export function buildChartOptionsContent(): object {
   };
 }
 
+export function buildMcpRoutingContent(): object {
+  return {
+    title: "Advanced Zebrunner MCP Server — dual-MCP routing guide",
+    summary:
+      "When this server (mcp-zebrunner, the Advanced Zebrunner MCP Server) is loaded alongside Zebrunner's official hosted MCP (config key 'zebrunner', URL https://{workspace}.zebrunner.com/api/mcp), use this table to pick the right server for each task.",
+    servers: [
+      {
+        config_key: "zebrunner",
+        display_name: "Official Zebrunner MCP (beta)",
+        url: "https://{workspace}.zebrunner.com/api/mcp",
+        best_for: [
+          "Standard TCM CRUD (test cases, suites, runs, shared steps)",
+          "Server-side `filter` DSL on list_test_cases / adv_list_test_runs",
+          "File upload and inline image content (upload_file, get_image_file_content)",
+          "Bulk launch ops (add_comment_to_launches, assign_launches_to_milestone, etc.)",
+          "Milestone create (create_milestone; the Advanced server is read-only for milestones)",
+          "Issue link / unlink bulk operations on tests",
+        ],
+      },
+      {
+        config_key: "mcp-zebrunner",
+        display_name: "Advanced Zebrunner MCP Server (this server)",
+        tool_prefix: "adv_",
+        best_for: [
+          "Failure forensics (adv_analyze_test_failure, adv_detailed_analyze_launch_failures)",
+          "Reporting / dashboards (adv_generate_report, adv_regression_results_analyzer, adv_generate_weekly_regression_stability_report)",
+          "Runtime + flakiness analytics (adv_analyze_regression_runtime, adv_find_flaky_tests)",
+          "Duplicate / coverage analysis (adv_analyze_test_cases_duplicates*, adv_get_enhanced_test_coverage_with_rules)",
+          "Video + screenshot AI (adv_analyze_test_execution_video, adv_analyze_screenshot)",
+          "Read-only test/launch artifacts: list, metadata, text inline (adv_list_test_artifacts, adv_get_file_metadata, adv_download_artifact)",
+          "Preview/confirm safe mutations (adv_create_test_case, adv_update_test_case, adv_manage_test_run, adv_import_launch_results_to_test_run, adv_rerun_launch_failures, adv_start_launch [Jenkins Build Now only])",
+          "Guided test-case authoring wizard with similar-case warnings (adv_scaffold_test_case)",
+          "Test impact analysis for PR/code changes (adv_analyze_test_impact, /test-impact prompt)",
+          "Charts, role-specific prompts, session metrics, suite hierarchy navigation",
+        ],
+      },
+    ],
+    tool_name_collisions: [
+      "adv_create_test_case",
+      "adv_create_test_suite",
+      "adv_update_test_suite",
+      "adv_get_test_case_by_key",
+      "adv_list_test_suites",
+      "adv_list_test_runs",
+      "adv_list_test_run_test_cases",
+      "adv_get_test_execution_history",
+    ],
+    naming: {
+      primary_form: "adv_<name> (e.g. adv_create_test_case) — always registered",
+      legacy_alias: "<name> — deprecated; only when ZEBRUNNER_REGISTER_LEGACY_ALIASES=true",
+      removal_target: "Legacy aliases scheduled for removal in a future major release.",
+    },
+    semantic_warnings: [
+      {
+        tool: "adv_get_test_execution_history",
+        official_meaning: "Historical executions of the same test method (Public API).",
+        advanced_meaning: "Execution history of a Reporting test ID within a launch, including charts. Use adv_get_test_execution_history to make the choice explicit.",
+      },
+    ],
+    test_run_metadata: [
+      {
+        concern: "Test run environment (Public API field)",
+        advanced_tool: "adv_get_test_run_environments",
+        advanced_resource: "zebrunner://projects/{project_key}/environments",
+        official_tool: "list_environments (official Zebrunner MCP beta, when available)",
+        wire_format:
+          "adv_manage_test_run create/update: environment as { name } or { id } (legacy { key } accepted on Advanced MCP and resolved against the catalog when possible)",
+      },
+      {
+        concern: "Build / Platform configuration badges",
+        advanced_tool: "adv_get_test_run_configuration_groups",
+        note:
+          "adv_import_launch_results_to_test_run imports case statuses only — it does not set environment or configurations on the run",
+      },
+    ],
+    helpful_resources: [
+      "docs/OFFICIAL_MCP_PARITY.md — full tool-by-tool diff (regenerated by Phase A).",
+      "docs/OFFICIAL_MCP_DIFF.json — machine-readable diff including descriptions.",
+      "adv_about_mcp_tools tool with mode='routing' — same information surfaced inside chat.",
+    ],
+  };
+}
+
 export function buildFormatReferenceContent(): object {
   return {
     format_families: [
       {
         name: "data",
-        values: ["dto", "json", "string", "markdown"],
-        description: "Full data format for TCM tools (test cases, suites, hierarchy)",
-        tools_count: 18,
+        values: ["dto", "json", "compact", "string", "markdown"],
+        description: "Full data format for TCM tools (test cases, suites, hierarchy). compact = minified JSON.",
+        tools_count: 21,
         default: "json",
-        tips: "Use 'markdown' for human-readable output with clickable links",
+        env_flags: {
+          MCP_COMPACT_DEFAULTS: "When true, default becomes compact instead of json",
+          MCP_SUMMARY_DEFAULTS: "When true, default detail becomes summary on bulk reads",
+          MCP_MAX_RESULTS: "Positive int overrides max_results zod default (5000 bulk / 500 aggregate); tool arg wins",
+        },
+        tips: "Use detail=summary with compact for token-efficient list/filter reads; adv_get_test_case_by_key for full body",
       },
       {
         name: "data_simple",
         values: ["dto", "json", "string"],
         description: "Data format without markdown option (execution history, test run cases)",
-        tools_count: 6,
+        tools_count: 5,
         default: "json",
       },
       {
         name: "raw_formatted",
-        values: ["raw", "formatted"],
-        description: "API response vs formatted output for reporting/widget tools",
-        tools_count: 11,
+        values: ["raw", "formatted", "compact"],
+        description: "API response vs formatted output for launch listing tools. compact = minified JSON.",
+        tools_count: 9,
         default: "formatted",
-        tips: "Use 'raw' for unprocessed API responses when debugging",
+        env_flags: { MCP_COMPACT_DEFAULTS: "Future: may default launch reads to compact" },
+        tips: "Use 'raw' for pretty JSON API responses; 'compact' for minified JSON",
       },
       {
         name: "verbosity",
@@ -359,13 +455,30 @@ export function registerResources(server: McpServer, deps: ResourceDependencies)
     "report_types",
     "zebrunner://reports/types",
     {
-      description: "Available report types for the generate_report tool with descriptions, parameters, and examples",
+      description: "Available report types for the adv_generate_report tool with descriptions, parameters, and examples",
     },
     async () => ({
       contents: [{
         uri: "zebrunner://reports/types",
         mimeType: "application/json",
         text: JSON.stringify(buildReportTypesContent(), null, 2),
+      }],
+    }),
+  );
+
+  // ── 1.2b Static: Dual-MCP Routing Guide ────────────────────────────────────
+
+  server.registerResource(
+    "mcp_routing",
+    "zebrunner://mcp-routing",
+    {
+      description: "Dual-MCP routing guide explaining when to use the official Zebrunner MCP versus the Advanced Zebrunner MCP Server (this server). Read when both MCPs are connected.",
+    },
+    async () => ({
+      contents: [{
+        uri: "zebrunner://mcp-routing",
+        mimeType: "application/json",
+        text: JSON.stringify(buildMcpRoutingContent(), null, 2),
       }],
     }),
   );
@@ -597,7 +710,41 @@ export function registerResources(server: McpServer, deps: ResourceDependencies)
     },
   );
 
-  // ── 2.3 Template: Configuration Groups ─────────────────────────────────────
+  // ── 2.3 Template: Environments ─────────────────────────────────────────────
+
+  server.registerResource(
+    "project_environments",
+    new ResourceTemplate("zebrunner://projects/{project_key}/environments", {
+      list: projectListCallback("environments", "Environments"),
+      complete: { project_key: projectKeyComplete() },
+    }),
+    {
+      description:
+        "TCM test run environments for a project (Public API GET /environments). Use name or id in adv_manage_test_run.",
+    },
+    async (uri, { project_key }) => {
+      resourceTrace("project_environments", uri, { project_key: String(project_key) });
+      const pk = String(project_key);
+      const cacheKey = `environments:${pk}`;
+      let envs = cache.get<any>(cacheKey);
+
+      if (!envs) {
+        debugLog("Fetching environments", { project_key: pk });
+        envs = await client.listEnvironments({ projectKey: pk });
+        cache.set(cacheKey, envs);
+      }
+
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify(envs, null, 2),
+        }],
+      };
+    },
+  );
+
+  // ── 2.4 Template: Configuration Groups ─────────────────────────────────────
 
   server.registerResource(
     "project_configuration_groups",
@@ -703,7 +850,7 @@ export function registerResources(server: McpServer, deps: ResourceDependencies)
     },
   );
 
-  debugLog("Registered 13 MCP resources (5 static + 8 templates)");
+  debugLog("Registered 15 MCP resources (6 static + 9 templates)");
 }
 
 /**
@@ -712,7 +859,7 @@ export function registerResources(server: McpServer, deps: ResourceDependencies)
  */
 export { MAX_CACHE_ENTRIES };
 
-// ── Resource catalog (used by about_mcp_tools) ──────────────────────────────
+// ── Resource catalog (used by adv_about_mcp_tools) ──────────────────────────────
 
 export type ResourceMeta = {
   name: string;
@@ -724,7 +871,8 @@ export type ResourceMeta = {
 export function getResourcesCatalog(): ResourceMeta[] {
   return [
     { name: "available_projects", uri: "zebrunner://projects", description: "All projects accessible to the current user with keys, IDs, and metadata", type: "static" },
-    { name: "report_types", uri: "zebrunner://reports/types", description: "Available report types for generate_report with descriptions, parameters, and examples", type: "static" },
+    { name: "report_types", uri: "zebrunner://reports/types", description: "Available report types for adv_generate_report with descriptions, parameters, and examples", type: "static" },
+    { name: "mcp_routing", uri: "zebrunner://mcp-routing", description: "Dual-MCP routing guide: when to prefer the official Zebrunner MCP vs the Advanced Zebrunner MCP Server", type: "static" },
     { name: "time_periods", uri: "zebrunner://periods", description: "Valid time period values accepted by reporting and widget tools", type: "static" },
     { name: "chart_options", uri: "zebrunner://charts", description: "Chart delivery formats (png, html, text) and chart types (pie, bar, line, etc.)", type: "static" },
     { name: "output_formats", uri: "zebrunner://formats", description: "Output format parameter families used across tools", type: "static" },
@@ -733,6 +881,7 @@ export function getResourcesCatalog(): ResourceMeta[] {
     { name: "project_priorities", uri: "zebrunner://projects/{project_key}/priorities", description: "Automation priorities for a project", type: "template" },
     { name: "project_milestones", uri: "zebrunner://projects/{project_key}/milestones", description: "Active milestones for a project", type: "template" },
     { name: "project_result_statuses", uri: "zebrunner://projects/{project_key}/result-statuses", description: "Test result statuses for a project", type: "template" },
+    { name: "project_environments", uri: "zebrunner://projects/{project_key}/environments", description: "Test run environments (name/id for adv_manage_test_run)", type: "template" },
     { name: "project_configuration_groups", uri: "zebrunner://projects/{project_key}/configuration-groups", description: "Configuration groups (browsers, devices, etc.) for a project", type: "template" },
     { name: "project_fields_layout", uri: "zebrunner://projects/{project_key}/fields", description: "Custom fields layout for a project", type: "template" },
     { name: "project_suite_hierarchy", uri: "zebrunner://projects/{project_key}/suite-hierarchy", description: "Full suite hierarchy tree for a project", type: "template" },

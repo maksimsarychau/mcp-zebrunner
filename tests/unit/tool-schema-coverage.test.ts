@@ -4,8 +4,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { TOOL_SCHEMA_REQUIRED_KEYS } from "../helpers/tool-coverage-matrix.js";
 
+function readRegistrationSources(): string {
+  const root = process.cwd();
+  return [
+    path.join(root, "src", "server.ts"),
+    path.join(root, "src", "handlers", "widget-hub-tools.ts"),
+    path.join(root, "src", "handlers", "widget-authoring-trend-tool.ts"),
+  ]
+    .map(f => fs.readFileSync(f, "utf-8"))
+    .join("\n");
+}
+
 function readServerSource() {
-  return fs.readFileSync(path.join(process.cwd(), "src", "server.ts"), "utf-8");
+  return readRegistrationSources();
 }
 
 function extractBracedBlock(source: string, openBraceIdx: number, limit: number): string | null {
@@ -37,7 +48,7 @@ function extractBracedBlock(source: string, openBraceIdx: number, limit: number)
 
 function schemaBlockForTool(source: string, toolName: string): string | null {
   const escapedName = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const startPattern = new RegExp(`server\\.registerTool\\(\\s*"${escapedName}"`, "m");
+  const startPattern = new RegExp(`server\\.registerTool\\(\\s*['"]${escapedName}['"]`, "m");
   const startMatch = source.match(startPattern);
   if (!startMatch || startMatch.index === undefined) return null;
 
@@ -105,7 +116,8 @@ describe("Tool Schema Coverage", () => {
     const source = readServerSource();
 
     for (const [toolName, requiredKeys] of Object.entries(TOOL_SCHEMA_REQUIRED_KEYS)) {
-      const schema = schemaBlockForTool(source, toolName);
+      const serverToolName = toolName.startsWith("adv_") ? toolName.slice("adv_".length) : toolName;
+      const schema = schemaBlockForTool(source, serverToolName);
       if (requiredKeys.length === 0) {
         assert.ok(schema !== null, `schema block should exist for ${toolName} (can be empty object)`);
         continue;
@@ -137,10 +149,31 @@ describe("Tool Schema Coverage", () => {
     }
 
     const aboutSchema = schemaBlockForTool(source, "about_mcp_tools");
-    assert.ok(/mode\s*:\s*z\.enum\(\["summary",\s*"tool",\s*"prompts",\s*"resources",\s*"metrics"\]\)/.test(aboutSchema), "about_mcp_tools should enforce mode enum");
+    assert.ok(/mode\s*:\s*z\.enum\(\["summary",\s*"tool",\s*"prompts",\s*"resources",\s*"metrics",\s*"routing"\]\)/.test(aboutSchema), "about_mcp_tools should enforce mode enum including 'routing'");
     assert.ok(/tool_name\s*:/.test(aboutSchema), "about_mcp_tools should expose tool_name");
     assert.ok(/include_examples\s*:/.test(aboutSchema), "about_mcp_tools should expose include_examples");
     assert.ok(/include_token_estimates\s*:/.test(aboutSchema), "about_mcp_tools should expose include_token_estimates");
     assert.ok(/include_role_benefits\s*:/.test(aboutSchema), "about_mcp_tools should expose include_role_benefits");
+    assert.ok(/metrics_breakdown\s*:/.test(aboutSchema), "about_mcp_tools should expose metrics_breakdown");
+    assert.ok(/metrics_reset\s*:/.test(aboutSchema), "about_mcp_tools should expose metrics_reset");
+  });
+
+  it("Tier 2 reporting tools expose compact in format enum", () => {
+    const source = readServerSource();
+    for (const toolName of [
+      "get_platform_results_by_period",
+      "get_top_bugs",
+      "get_project_milestones",
+      "get_available_projects",
+      "list_test_runs",
+      "get_test_run_by_id",
+      "list_test_run_test_cases",
+    ]) {
+      const schema = schemaBlockForTool(source, toolName);
+      assert.ok(
+        /format:\s*z\.enum\(\['raw',\s*'formatted',\s*'compact'\]/.test(schema ?? ""),
+        `${toolName} should include compact in format enum`,
+      );
+    }
   });
 });

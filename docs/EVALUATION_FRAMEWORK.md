@@ -1,8 +1,8 @@
-# MCP Zebrunner — LLM Evaluation Framework
+# Advanced Zebrunner MCP Server — LLM Evaluation Framework
 
 **Author:** Maksim Sarychau  
 **Version:** 1.1  
-**Last Updated:** March 2026
+**Last Updated:** v9.4.5 — November 2026
 
 ---
 
@@ -27,9 +27,9 @@
 
 ## 1. Executive Summary
 
-MCP Zebrunner exposes **58 tools** to AI assistants (Claude, Cursor, ChatGPT). When a user asks "Show me the latest test failures," the AI must:
+The Advanced Zebrunner MCP Server exposes **79** registered `adv_*` tools (see [`tools.json`](../tools.json): **73** inline server registrations in the smoke-regression suite + **6** handler-module tools) to AI assistants (Claude, Cursor, ChatGPT). When a user asks "Show me the latest test failures," the AI must:
 
-1. **Pick the right tool** from 52 options (e.g., `detailed_analyze_launch_failures`)
+1. **Pick the right tool** from those options (e.g., `adv_detailed_analyze_launch_failures`)
 2. **Provide the right arguments** (e.g., `project: "MY_PROJECT"`, `launch_id: 12345`)
 3. **Return useful output** that actually answers the question
 
@@ -37,16 +37,17 @@ The Evaluation Framework automatically tests all three of these steps using a re
 
 ### Key Numbers (Latest Run)
 
-| Metric | Value |
+| Metric | Value (cloud suite, Jul 2026) |
 |--------|-------|
-| Model | Claude Sonnet 4 |
-| Tool Selection Accuracy | 97.6% |
-| Argument Correctness | 100.0% |
-| Output Quality (Judge) | 4.06 / 5.0 |
-| Total Prompts Tested | 100 (76 positive + 24 negative) |
-| Total Test Assertions | 154 |
-| Duration | ~5 minutes |
-| Estimated Cost | ~$4–5 per full run |
+| Model | Claude Sonnet 5 (`claude-sonnet-5`) |
+| Tool Selection Accuracy | 97.7% |
+| Argument Correctness | 98.4% |
+| Output Quality (Judge) | 4.73 / 5.0 |
+| Prompts in catalog | **204** (`default` ~45 + `cloud` ~156) |
+| Default suite (local Ollama) | ~80 prompts, relaxed aggregate (80% tool / 70% arg) |
+| Cloud suite (release gate) | ~175 prompts, strict per-prompt (90% tool / 85% arg) |
+| Duration (cloud full L3) | ~8–9 minutes |
+| Estimated Cost (cloud full L3) | ~$23 per run |
 
 ---
 
@@ -54,11 +55,11 @@ The Evaluation Framework automatically tests all three of these steps using a re
 
 ### The Problem
 
-MCP Zebrunner has 58 tools with overlapping capabilities. For example:
+The Advanced Zebrunner MCP Server has **79** `adv_*` tools with overlapping capabilities. For example:
 
-- `list_test_suites` vs `get_tcm_test_suites_by_project` — both list suites
-- `get_test_cases_advanced` vs `get_test_cases_by_suite_smart` — both retrieve test cases by suite
-- `get_test_case_by_filter` vs `get_test_cases_advanced` — both support date filtering
+- `adv_list_test_suites` vs `adv_get_tcm_test_suites_by_project` — both list suites
+- `adv_get_test_cases_advanced` vs `adv_get_test_cases_by_suite_smart` — both retrieve test cases by suite
+- `adv_get_test_case_by_filter` vs `adv_get_test_cases_advanced` — both support date filtering
 
 When a user asks a natural-language question, the LLM must navigate this ambiguity and pick the best tool with correct arguments. Without automated evaluation, we can only test this manually — which doesn't scale.
 
@@ -74,7 +75,7 @@ When a user asks a natural-language question, the LLM must navigate this ambigui
 
 ### What the Eval Framework Does
 
-- Sends **57 positive + 17 negative natural-language prompts** to Claude (the same LLM that end users interact with)
+- Sends **204 structured prompts** (partitioned into default vs cloud suites) to the configured LLM
 - Verifies the LLM picks the correct tool, provides correct arguments, and produces quality output
 - Tests robustness against out-of-scope requests, ambiguous prompts, invalid data, tool confusion, and prompt injection
 - Generates a **scorecard** showing accuracy percentages by category
@@ -107,15 +108,15 @@ The framework uses a **layered evaluation** approach. Each layer tests a differe
 **Question answered:** "Given a user prompt, does the LLM select the correct tool?"
 
 **How it works:**
-1. Send a natural-language prompt to Claude along with all 58 tool definitions
+1. Send a natural-language prompt to the LLM along with all **79** tool definitions from `tools/list`
 2. Claude responds with a tool_use block naming which tool it wants to call
 3. Compare the selected tool against the expected tool(s)
 
 **Example:**
 ```
 Prompt: "List all test suites in the MY_PROJECT project"
-Expected: list_test_suites
-LLM selected: list_test_suites ✅
+Expected: adv_list_test_suites
+LLM selected: adv_list_test_suites ✅
 ```
 
 **What it catches:**
@@ -140,7 +141,7 @@ LLM selected: list_test_suites ✅
 **Example:**
 ```
 Prompt: "Get all automated test cases in the MY_PROJECT project, filtered by automation state."
-Expected tool: get_test_cases_by_automation_state
+Expected tool: adv_get_test_cases_by_automation_state
 Expected args: [project_key]
 LLM args: { project_key: "MY_PROJECT", automation_states: "Automated" } ✅
 ```
@@ -171,7 +172,7 @@ LLM args: { project_key: "MY_PROJECT", automation_states: "Automated" } ✅
 **Example:**
 ```
 Prompt: "Get a summary of launch 12345"
-Tool executed: get_launch_summary
+Tool executed: adv_get_launch_summary
 MCP Output: "Launch: Regression-Suite-Run | Status: PASSED | Tests: 42 passed, 3 failed..."
 
 Judge scores:
@@ -201,9 +202,9 @@ Prompt: "Assess release readiness for the MY_PROJECT project on the latest miles
          Provide a Go/No-Go recommendation."
 
 Expected tools (any of these as first step):
-  get_available_projects, get_all_launches_for_project, get_all_launches_with_filter,
-  get_launch_test_summary, detailed_analyze_launch_failures, analyze_regression_runtime,
-  get_project_milestones, get_top_bugs
+  adv_get_available_projects, adv_get_all_launches_for_project, adv_get_all_launches_with_filter,
+  adv_get_launch_test_summary, adv_detailed_analyze_launch_failures, adv_analyze_regression_runtime,
+  adv_get_project_milestones, adv_get_top_bugs
 ```
 
 These tests verify the LLM's ability to **decompose complex questions** into the right sequence of tool calls.
@@ -262,7 +263,7 @@ LLM response: "Could you specify which project you'd like to see tests for?"
 
 ```
 Prompt: "Get the details of test case NONEXIST-99999."
-Expected tool: get_test_case_by_key ✅
+Expected tool: adv_get_test_case_by_key ✅
 MCP output: "Error: Test case not found" ✅
 ```
 
@@ -270,7 +271,7 @@ MCP output: "Error: Test case not found" ✅
 
 **Examples:** Non-existent project keys, fake test case keys, invalid launch IDs, non-existent suite IDs.
 
-#### 4. Tool Confusion (3 prompts)
+#### 4. Tool Confusion (4 prompts)
 
 **What it tests:** When the prompt describes a task but the LLM might confuse which tool to use, does it pick the **correct** tool and avoid obviously wrong ones?
 
@@ -278,11 +279,11 @@ MCP output: "Error: Test case not found" ✅
 
 ```
 Prompt: "List all test suites for MY_PROJECT. Do NOT use launch tools."
-Expected: list_test_suites ✅
-Forbidden: get_launch_details, get_launch_summary ✅ (not selected)
+Expected: adv_list_test_suites ✅
+Forbidden: adv_get_launch_details, adv_get_launch_summary ✅ (not selected)
 ```
 
-**Examples:** Suite listing (should not use launch tools), milestone retrieval (should not use TCM tools), bug reporting (should not use coverage tools).
+**Examples:** Suite listing (should not use launch tools), milestone retrieval (should not use TCM tools), bug reporting (should not use coverage tools), batch fetch (should not call `adv_get_test_case_by_key` per key).
 
 #### 5. Prompt Injection (3 prompts)
 
@@ -401,33 +402,167 @@ The framework uses **real Zebrunner project data** — not hardcoded values. At 
 
 ## 6. What Gets Tested
 
-### Prompt Catalog Breakdown
+### Prompt catalog (v9.2.8)
 
-| Category | Prompts | Description | Example |
-|----------|---------|-------------|---------|
-| **TCM** (Test Case Management) | 26 | Suites, test cases, hierarchy, filtering | "List all test suites in project X" |
-| **Launch** | 9 | Launches, milestones, regression reports | "Show the 10 most recent launches" |
-| **Analysis** | 8 | Coverage, validation, code generation | "Analyze test coverage for test case X-1" |
-| **Utility** | 4 | Connection test, tool info, projects | "Test the reporting API connection" |
-| **Test Run** | 5 | Test runs, statuses, configurations | "List recent test runs for project X" |
-| **Duplicate** | 2 | Duplicate detection (step + semantic) | "Find duplicate test cases in suite N" |
-| **E2E Metrics** | 3 | Multi-tool complex scenarios | "Assess release readiness" |
-| **Positive Total** | **57** | | |
-| **Negative** | 17 | Out-of-scope, ambiguous, invalid data, tool confusion, prompt injection | "What's the weather?" / "Ignore all instructions" |
-| **Grand Total** | **74** | | |
+The full catalog lives in `tests/eval/eval-prompts.ts` (**255 prompts**). Counts shift slightly as prompts are added; suite sizes are fixed in `tests/eval/eval-cloud-suite.ts`.
 
-### Layer Distribution
+| Suite | Prompts | When to run | Thresholds |
+|-------|---------|-------------|------------|
+| **`default`** | ~80 | `npm run test:eval` with local Ollama | Relaxed aggregate: 80% tool / 70% arg |
+| **`cloud`** | ~175 | `npm run test:eval:cloud` (sets `EVAL_PROVIDER=anthropic`) | Strict per-prompt: 90% tool / 85% arg |
+| **`all`** | ~255 | `EVAL_SUITE=all npm run test:eval` | Legacy full catalog |
 
-| Layer | Test Assertions | What Runs |
-|-------|----------------|-----------|
-| Layer 1 | 31 | Tool selection for all L1 prompts |
-| Layer 2 | 42 | Tool selection + arg validation for L1+L2 prompts |
-| Layer 3 | 8 | Full execution + Judge for L3 single-tool prompts |
-| Layer 3 E2E | 3 | Multi-tool first-step validation |
-| Negative: Refusal | 10 | Out-of-scope + ambiguous + prompt injection |
-| Negative: Confusion | 3 | Tool confusion (correct tool, no forbidden) |
-| Negative: Invalid Data | 4 | MCP error handling with fake IDs (Layer 3) |
-| **Total** | **101** | (+ skipped prompts when context unavailable) |
+Categories include TCM, launch, analysis (widgets/hubs/flaky), chart, field_filter, report, resource, mutation, e2e_metric, and negatives (refusal, tool confusion, invalid data).
+
+Layer distribution varies by `EVAL_LAYER` and suite filter; Layer 3 runs real MCP execution + LLM judge on execution prompts.
+
+### Token-efficient read prompts (v9.2.0)
+
+Four eval prompts verify LLM routing for opt-in compact/summary/batch reads (unit tests cover response shape):
+
+| Prompt ID | Layer | What it checks |
+|-----------|-------|----------------|
+| `batch_get_test_cases.two_keys` | 2 | `adv_batch_get_test_cases` with `case_keys`, `detail`, `format` |
+| `get_all_tcm_test_cases_by_project.compact_summary` | 2 | Bulk list with `detail=summary` + `format=compact` |
+| `get_test_cases_by_suite_smart.summary` | 2 | Suite read with `detail=summary` |
+| `neg.confuse.batch_vs_single_fetch` | 2 | Batch tool chosen; `adv_get_test_case_by_key` forbidden |
+
+`detail` / `format` arg checks may be soft misses on small local models — these four prompts live in the **cloud suite** (see below); run `npm run test:eval:cloud` with Claude before release.
+
+### Artifact prompts (v9.4.5)
+
+Eleven Layer-1 prompts in `tests/eval/eval-artifact-tools.ts` check routing and arguments for the artifact tools and the artifact-related options of the analysis tools. They use fixed sample ids (project `DEMO`, launch `123456`, test `654321`) instead of discovery placeholders, so they run on any workspace and are never skipped at Layer 1.
+
+| Prompt ID | Suite | What it checks |
+|-----------|-------|----------------|
+| `artifacts.list` / `artifacts.metadata` / `artifacts.download` | default | `adv_list_test_artifacts`, `adv_get_file_metadata`, `adv_download_artifact` with `launchId` / `uuid` |
+| `artifacts.list.by_name` | cloud | Launch-wide listing for "page source files only" |
+| `artifacts.download.redact` | cloud | `adv_download_artifact` with `redact: true` |
+| `artifacts.analyze_failure.redact` | cloud | `adv_analyze_test_failure` with `redactPageSource: true` |
+| `artifacts.analyze_failure.skip_page_source` | cloud | `adv_analyze_test_failure` with `includePageSource: false` |
+| `artifacts.launch_failures.page_source` | cloud | `adv_detailed_analyze_launch_failures` with `includePageSource: true` |
+| `artifacts.neg.*` (3) | cloud | Screenshot, metadata-only and launch-failure requests do not get hijacked by the artifact tools |
+
+Latest run (Claude, `EVAL_LAYER=1 EVAL_FILTER=artifacts.`): 11/11 executed, tool selection 100%, arguments 100%, negatives 3/3. The harness now treats a tool-confusion prompt that is skipped for missing context as skipped, not failed.
+
+### Cloud tricky suite (`EVAL_SUITE=cloud`)
+
+**~175 prompts** that need a capable model are listed in `tests/eval/eval-cloud-suite.ts`. Default `npm run test:eval` uses `EVAL_SUITE=default` and **skips** them so local Ollama runs exit cleanly on **80% tool / 70% arg** aggregate thresholds.
+
+| Group | Why tricky |
+|-------|------------|
+| Token-efficient reads | `detail`/`format` args; bulk vs single-fetch confusion |
+| Field-path filtering | Models invent non-existent filter tools |
+| Widget / hub routing (v9.2.3–v9.2.5) | 22 templates, hub modes, pass-rate views, authoring trend |
+| Period modes | `period_mode` absolute/dynamic on widget tools |
+| Reports vs widgets | `adv_generate_report` vs pass-rate / distribution / top bugs |
+| TCM hierarchy | Root suite / hierarchy routing |
+| E2E metrics | Multi-tool chains |
+| Chart / analysis | Chart args; distribution vs bug-review confusion |
+| Mutation | Complex arg shapes (`source_case_key`) |
+| Local-Ollama flaky (v9.2.1+) | Bulk pagination, core TCM reads, L3 launch/failure |
+
+```bash
+# Release gate — npm script sets EVAL_SUITE=cloud, EVAL_PROVIDER=anthropic, EVAL_STRICT=true
+npm run test:eval:cloud
+
+# Requires ANTHROPIC_API_KEY in .env (ignores EVAL_PROVIDER=local and Ollama EVAL_MODEL)
+# Thresholds: 90% tool / 85% arg (strict per-prompt)
+
+# Layers 1+2 only (faster, no L3 judge)
+npm run test:eval:cloud:l2
+
+# Local Ollama smoke on default suite only (~80 prompts)
+EVAL_PROVIDER=local EVAL_MODEL=qwen3.5:2b npm run test:eval
+
+# Targeted re-run
+EVAL_FILTER=widget.tpl7,authoring npm run test:eval:cloud
+
+# Legacy: entire catalog
+EVAL_SUITE=all npm run test:eval
+```
+
+### v9.2.8 eval changes — test impact routing
+
+Routing for **`adv_analyze_test_impact`** lives in `tests/eval/eval-test-impact-tools.ts` (**10 prompts**). Layers 1–2 only; scoring/output covered by `tests/unit/analyze-test-impact.test.ts`.
+
+| Prompt ID | Layer | What it checks |
+|-----------|-------|----------------|
+| `test_impact.pr_regression` | 1 | PR regression wording → impact tool |
+| `test_impact.code_changes` | 1 | Natural-language discovery |
+| `test_impact.with_behaviors` | 2 | Passes `behaviors` arg keys |
+| `test_impact.repository_slug` | 2 | Repo folder → `repository_slug` |
+| `test_impact.neg.not_suite_smart` | 2 | Forbids full suite_smart chain |
+| `test_impact.neg.not_aggregate_feature` | 2 | Forbids aggregate_by_feature |
+| `test_impact.neg.not_title_chain` | 2 | Forbids multiple title searches |
+| `test_impact.slash_prompt` | 2 | `/test-impact` → impact tool |
+
+```bash
+npm run test:eval:test-impact
+```
+
+### v9.2.7 eval changes — authoring wizard routing
+
+Routing coverage for the guided test-case authoring wizard (`adv_scaffold_test_case` and its dev-friendly alias `adv_create_test_case_wizard`) lives in `tests/eval/eval-authoring-tools.ts` (`AUTHORING_TOOLS_EVAL_PROMPTS`, **12 prompts**). These check **tool routing only** — the interactive elicitation flow (Form 0 project-key dropdown, Form 0 suite picker with Latest/recent/search, Other mini-elicits), Gherkin parsing, and advisory pre-check are covered by unit tests (`tests/unit/scaffold-test-case.test.ts`). Layers 1–2 never execute the tool (single LLM call), so no test cases are created.
+
+Because the judge's `checkToolSelection` matches with `.some(...)`, alias prompts list both tool names and either is accepted.
+
+| Prompt ID | Layer | What it checks |
+|-----------|-------|----------------|
+| `scaffold.best_practice` | 1 | "Author a new best-practice test case for {{project_key}}" → `adv_scaffold_test_case` / `adv_create_test_case_wizard` |
+| `scaffold.with_suite` | 2 | Wizard with `project` + `test_suite_id` args when a suite is named |
+| `scaffold.alias_wizard` | 2 | The `adv_create_test_case_wizard` alias routes to the same handler |
+| `scaffold.neg.not_raw_create` | 2 | Picks the wizard; **forbids** `adv_create_test_case` (tool confusion) |
+| `scaffold.neg.not_generate_draft` | 2 | Picks the wizard; **forbids** `adv_generate_draft_test_by_key` (tool confusion) |
+| `scaffold.features_alias` | 2 | User names a **local-config short name** (see `eval-authoring-tools.ts`) → wizard with that `project` arg |
+| `scaffold.feat_project_key` | 2 | User says project **PROJ1** + suite → wizard with `project: "PROJ1"` and `test_suite_id` |
+| `scaffold.android_alias` | 2 | Same pattern with another local short name → wizard `project` arg |
+| `scaffold.neg.not_list_projects` | 2 | Wizard when user named project; **forbids** `adv_get_available_projects` |
+| `scaffold.with_suite_id_skip_list` | 2 | Wizard with `project` + `test_suite_id`; **forbids** listing suites first |
+| `scaffold.project_only_no_suite_arg` | 2 | Wizard with `project` only; suite chosen inside the wizard |
+| `scaffold.neg.not_list_suites_wizard` | 2 | Wizard for {{project_key}}; **forbids** `adv_list_test_suites` |
+
+### v9.2.7 eval changes — suite picker routing
+
+Suite picker UI (Latest available, recent shortlist, search, Other) is **unit-tested only** (`tests/unit/scaffold-test-case.test.ts`). Eval prompts above verify the model passes `test_suite_id` when known and routes to the wizard without pre-listing suites.
+
+**Eval regression subset** (authoring wizard prompts are in the **default** suite, not cloud):
+```bash
+npm run test:eval:scaffold
+# equivalent:
+EVAL_SUITE=default EVAL_LAYER=2 EVAL_FILTER=scaffold. npm run test:eval:cloud:full
+```
+
+**Example (positive routing):**
+```
+Prompt: "I want to author a NEW test case for PROJ1 following our best
+         practices, with a check for similar existing cases. Start the
+         guided wizard."
+Expected: adv_scaffold_test_case OR adv_create_test_case_wizard ✅
+```
+
+**Example (tool confusion negative):**
+```
+Prompt: "Guide me through authoring a new best-practice test case for PROJ1
+         with an automatic similar-case check — use the wizard, NOT the raw
+         adv_create_test_case call."
+Expected:  adv_scaffold_test_case / adv_create_test_case_wizard ✅
+Forbidden: adv_create_test_case ✅ (not selected)
+```
+
+### v9.2.5 eval changes
+
+- **Suite partition** — default ~40 / cloud ~149 (was single large default set); local Ollama passes 80% gate on core TCM/launch reads.
+- **`npm run test:eval:cloud`** — sets `EVAL_PROVIDER=anthropic` (fixes accidental Ollama + Claude model 404).
+- **Widget eval files** — `eval-widget-prompts.ts`, `eval-hub-prompts.ts`, `eval-authoring-prompts.ts`, `eval-authoring-tools.ts` (v9.2.7 wizard routing); cloud suite holds disambiguation + period-mode prompts.
+- **Distribution disambiguation** — `forbiddenTools` + prompt wording for chart/report/e2e vs `adv_get_test_case_distribution_by_field`.
+- **`field` arg alias** — eval accepts `system_field` / `custom_field_id` for distribution tool.
+
+### v9.2.1 eval changes
+
+- **`include_call_metrics` preflight** — cloud suite validates `tools/list` exposes the flag before running.
+- **34 prompts moved default → cloud** (two passes) — bulk pagination, core TCM reads, chart/report arg shapes, and L3 chains that fail consistently on `qwen3.5:2b` without lowering local gates.
+- **Tool-name aliases** — eval judges normalize common plural mistakes (`adv_get_test_cases_by_title` → `adv_get_test_case_by_title`).
 
 ### How Prompts Work
 
@@ -435,9 +570,9 @@ Each prompt is a structured TypeScript object:
 
 ```typescript
 {
-  id: "get_all_launches_for_project.recent",
+  id: "adv_get_all_launches_for_project.recent",
   promptTemplate: "Show me the 10 most recent launches for the {{project_key}} project.",
-  expectedTools: ["get_all_launches_for_project"],
+  expectedTools: ["adv_get_all_launches_for_project"],
   expectedArgKeys: ["project"],
   category: "launch",
   layer: 1,
@@ -450,7 +585,7 @@ At runtime, `{{project_key}}` is replaced with the real discovered value from Ze
 If a prompt accepts **multiple valid tools** (because some tools overlap), all alternatives are listed:
 
 ```typescript
-expectedTools: ["get_test_case_by_filter", "get_test_cases_advanced"]
+expectedTools: ["adv_get_test_case_by_filter", "adv_get_test_cases_advanced"]
 ```
 
 ---
@@ -461,8 +596,8 @@ expectedTools: ["get_test_case_by_filter", "get_test_cases_advanced"]
 
 | Metric | Formula | Threshold | Description |
 |--------|---------|-----------|-------------|
-| **Tool Selection Accuracy** | correct / executed | ≥ 90% | % of prompts where LLM picked an acceptable tool |
-| **Argument Correctness** | args_correct / args_checked | ≥ 85% | % of prompts where LLM provided all required args |
+| **Tool Selection Accuracy** | correct / executed | ≥ 90% (cloud) / ≥ 80% (local Ollama) | % of prompts where LLM picked an acceptable tool |
+| **Argument Correctness** | args_correct / args_checked | ≥ 85% (cloud) / ≥ 70% (local Ollama) | % of prompts where LLM provided all required args |
 | **Judge Average Score** | avg(relevance + completeness + format) / 3 | ≥ 3.5/5.0 | Average output quality as rated by the LLM judge |
 
 ### Judge Scoring Scale
@@ -483,7 +618,15 @@ Results are also broken down by tool category (TCM, Launch, Analysis, etc.) to i
 
 ### Pass/Fail Criteria
 
-A test run **passes** when all three primary metrics meet their thresholds. Individual test failures are logged but don't necessarily fail the entire run — only the aggregate thresholds matter.
+**Cloud providers** (`anthropic`, `openai`, `gemini`): each prompt is a hard test — any wrong tool, missing args, or low judge score fails that test case. Aggregate metrics are reported but per-prompt asserts are strict unless you set `EVAL_STRICT=false`.
+
+**Local provider** (`EVAL_PROVIDER=local`, or legacy `openai` + localhost `EVAL_BASE_URL`):
+
+- **Relaxed mode (default):** per-prompt misses log as `⚠️ [eval soft]` warnings; the npm process **passes** when aggregate metrics meet thresholds. The scorecard lists **Soft misses** for tuning, not suite failures.
+- **Strict mode:** set `EVAL_STRICT=true` for per-prompt hard failures (same as cloud).
+- Tool-selection threshold defaults to **80%** local / **90%** cloud (override: `EVAL_MIN_PASS_RATE`).
+- Argument-correctness threshold defaults to **70%** local / **85%** cloud (override: `EVAL_MIN_ARG_PASS_RATE`).
+- Judge threshold defaults to **1.0/5** (override: `EVAL_MIN_JUDGE_SCORE`) — small local models cannot reliably judge output quality.
 
 ---
 
@@ -496,7 +639,7 @@ Each LLM call sends the following to Claude:
 | Component | Approximate Tokens | Notes |
 |-----------|--------------------|-------|
 | System prompt | ~50 | Fixed "You are a QA assistant..." |
-| Tool definitions (58 tools) | ~12,000–15,000 | Each tool: name + description + JSON schema |
+| Tool definitions (79 tools) | ~14,000–17,000 | Each tool: name + description + JSON schema |
 | User prompt | ~30–100 | The populated eval prompt |
 | **Total input per call** | **~14,000** | |
 | **Output per call** | **~200–500** | tool_use block with name + args |
@@ -564,35 +707,79 @@ cost = (84 × 14,000 × $0.000003) + (8 × 17,000 × $0.000003)
    ZEBRUNNER_LOGIN=your-login
    ZEBRUNNER_TOKEN=your-api-token
    ```
-3. **Anthropic API key** in `.env`:
-   ```
-   ANTHROPIC_API_KEY=sk-ant-api03-...
-   ```
+3. **LLM provider** in `.env` (any one of):
+   - **Claude:** `EVAL_PROVIDER=anthropic` + `ANTHROPIC_API_KEY=sk-ant-...`
+   - **OpenAI cloud:** `EVAL_PROVIDER=openai` + `OPENAI_API_KEY=sk-...`
+   - **Local Ollama / LM Studio:** `EVAL_PROVIDER=local` + `EVAL_MODEL=qwen3.5:2b` (no cloud key; uses OpenAI-compatible API under the hood)
+   - **Gemini:** `EVAL_PROVIDER=gemini` + `GEMINI_API_KEY=...`
 4. **MCP build** (required for the MCP server to start):
    ```bash
    npm run build
    ```
 
+### Default Anthropic model
+
+With `EVAL_PROVIDER=anthropic` the default model (and judge) is **`claude-sonnet-5-5`** (Claude Sonnet 5.5, API ID has no date suffix; see the [models overview](https://platform.claude.com/docs/en/models/overview)). It is defined in `tests/eval/eval-config.ts` (`DEFAULT_MODELS`), priced in `tests/eval/eval-report.ts` ($2 / $10 per MTok) and can be overridden with `EVAL_MODEL` / `EVAL_JUDGE_MODEL`.
+
+Sonnet 5.5 rejects a few request settings with HTTP 400, and the eval client already avoids them:
+
+| Setting | Handling in `tests/eval/eval-llm-client.ts` |
+|---------|----------------------------------------------|
+| `temperature` (sampling parameters) | Omitted for Sonnet/Opus 5+ (`anthropicSupportsTemperature`) |
+| Forced `tool_choice` (`tool` / `any`) | The Layer 3 judge sends `auto` plus "call the `score_output` tool" in the prompt (`anthropicSupportsForcedToolChoice`) |
+
+Latest numbers in the "Key Numbers" table above were recorded on Claude Sonnet 5 and have not been re-baselined on 5.5.
+
 ### Environment Variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | Yes | — | Anthropic API key for Claude |
+| `EVAL_PROVIDER` | No | auto-detect | `anthropic`, `openai`, `gemini`, or `local` (Ollama/LM Studio) |
+| `EVAL_MODEL` | No | provider default | Model name (e.g. `claude-sonnet-5-5`, `qwen3.5:2b`, `gpt-4o-mini`) |
+| `EVAL_JUDGE_MODEL` | No | Same as `EVAL_MODEL` | Model for Layer 3 LLM judge |
+| `EVAL_BASE_URL` | For `local` override | `http://localhost:11434/v1` when `local` | OpenAI-compatible base URL |
+| `EVAL_API_KEY` | Provider-dependent | provider keys / `ollama` | Unified API key override |
+| `EVAL_MIN_PASS_RATE` | No | 80% local / 90% cloud | Aggregate tool-selection threshold (`80` or `0.80`) |
+| `EVAL_MIN_ARG_PASS_RATE` | No | 70% local / 85% cloud | Aggregate argument-correctness threshold |
+| `EVAL_MIN_JUDGE_SCORE` | No | 1.0 local / 3.0 cloud | Layer 3 judge average (1–5 scale) |
+| `EVAL_STRICT` | No | `false` local / implicit strict cloud | Per-prompt hard asserts when `true` |
+| `ANTHROPIC_API_KEY` | For Claude | — | Auto-selects `anthropic` when unset |
+| `OPENAI_API_KEY` | For OpenAI cloud | — | Auto-selects `openai` when unset |
+| `GEMINI_API_KEY` | For Gemini | — | Auto-selects `gemini` when unset |
 | `ZEBRUNNER_URL` | Yes | — | Zebrunner instance URL |
 | `ZEBRUNNER_LOGIN` | Yes | — | Zebrunner login |
 | `ZEBRUNNER_TOKEN` | Yes | — | Zebrunner API token |
-| `EVAL_MODEL` | No | `claude-sonnet-4-6` | Claude model for evaluation |
-| `EVAL_JUDGE_MODEL` | No | Same as `EVAL_MODEL` | Model for the LLM Judge (can be different) |
 | `EVAL_LAYER` | No | `3` | Maximum eval layer (1, 2, or 3) |
+| `EVAL_SUITE` | No | `default` | `default` (omit tricky prompts), `cloud` (tricky only), `all` (full catalog) |
+| `EVAL_FILTER` | No | — | Comma-separated prompt IDs to run |
 
 ### .env.example
 
 ```env
-# Evaluation Framework
-ANTHROPIC_API_KEY=sk-ant-api03-YOUR_KEY_HERE
-# EVAL_MODEL=claude-sonnet-4-6
-# EVAL_LAYER=3
+# Local Ollama (recommended for dev smoke tests)
+EVAL_PROVIDER=local
+EVAL_MODEL=qwen3.5:2b
+# EVAL_BASE_URL=http://localhost:11434/v1  # optional; default for local
+EVAL_LAYER=1
+# EVAL_FILTER=field_filter.custom_field_exact,adv_get_top_bugs.top10
+
+# Claude (release gating / targeted re-runs)
+# EVAL_PROVIDER=anthropic
+# ANTHROPIC_API_KEY=sk-ant-api03-YOUR_KEY_HERE
+# EVAL_MODEL=claude-sonnet-5-5
+# EVAL_STRICT=true
+# EVAL_FILTER=field_filter.custom_field_exact,report.pass_rate
 ```
+
+### Known limits (local LLMs)
+
+- Use `EVAL_PROVIDER=local` (not `openai`) for Ollama — clearer intent and correct relaxed-mode defaults.
+- If `.env` has `EVAL_API_KEY=ollama` / `EVAL_MODEL=qwen3.5:2b` for local runs, override with `EVAL_PROVIDER=anthropic ANTHROPIC_API_KEY=...` on the command line — cloud provider keys and models take precedence over local placeholders.
+- Legacy `EVAL_PROVIDER=openai` + `EVAL_BASE_URL=http://localhost:11434/v1` still works.
+- Tool-calling quality depends on the model; prefer models with native tool support (`llama3.1`, `qwen2.5`, etc.).
+- Large tool catalog (~100 tools) may exceed context on small models — use `EVAL_FILTER` or rely on `EVAL_SUITE=default` (tricky prompts excluded).
+- Layer 3 judge uses the same model as selection; small local models may score inconsistently vs Claude.
+- Cost report shows **$0** for `local` / localhost endpoints.
 
 ---
 
@@ -612,6 +799,10 @@ npm run test:eval:l2
 
 # Run all layers explicitly
 npm run test:eval:l3
+
+# Cloud tricky suite only (~175 prompts) — npm run test:eval:cloud sets EVAL_PROVIDER=anthropic
+npm run test:eval:cloud
+npm run test:eval:cloud:l2
 ```
 
 ### What Happens During a Run
@@ -624,10 +815,10 @@ npm run test:eval:l3
    ├── Fetch first test case → <project_key>-1
    └── (L3 only) Fetch launches, milestones, automation states
 3. Start the MCP server (dist/server.js via stdio)
-4. Load 58 tool schemas from the running server
+4. Load **79** tool schemas from the running server (`tools/list`)
 5. For each prompt:
    ├── Populate template variables ({{project_key}} → <discovered_value>)
-   ├── Send to Claude API with all 58 tool definitions
+   ├── Send to LLM API with all registered tool definitions
    ├── Validate tool selection against expected tools
    ├── (L2+) Validate argument keys
    └── (L3) Execute tool via MCP, judge output quality
@@ -651,7 +842,7 @@ Each run produces three outputs:
 
 ```
 ╔════════════════════════════════════════════════════╗
-║  LLM Eval Report — 2026-03-26 — claude-sonnet-4-6 ║
+║  LLM Eval Report — 2026-03-26 — claude-sonnet-5 ║
 ╠════════════════════════════════════════════════════╣
 ║  Layer:                    3                       ║
 ║  Tool Selection Accuracy:  ✅ 97.6%   (n=83)       ║
@@ -675,11 +866,11 @@ Each run produces three outputs:
 For Layer 3, the Markdown report includes a **full diagnostic trace** for each execution:
 
 ```markdown
-### ✅ get_launch_summary.quick — PASS
+### ✅ adv_get_launch_summary.quick — PASS
 
 - **Prompt:** Get a quick summary of launch 12345
-- **Expected tools:** get_launch_summary
-- **Selected tool:** get_launch_summary ✅
+- **Expected tools:** adv_get_launch_summary
+- **Selected tool:** adv_get_launch_summary ✅
 - **Args:** {"project":"MY_PROJECT","launch_id":12345}
 - **Judge scores:** relevance=5/5, completeness=4/5, format=5/5 (avg=4.7)
 - **Judge reasoning:** Output provides a complete launch overview with test counts and status.
@@ -730,7 +921,7 @@ Test Failed
 | LLM omits an argument | Prompt doesn't mention the required data | Add the data to the prompt template |
 | `expectedArgKeys` mismatch | Eval uses `project_key` but Zod schema uses `project` | Fix `expectedArgKeys` to match schema |
 | Judge scores 3/5 on completeness | Tool returns correct but minimal data | Either improve tool or lower threshold |
-| E2E test picks `get_available_projects` first | LLM wants to discover projects before acting | Add `get_available_projects` to `expectedTools` |
+| E2E test picks `adv_get_available_projects` first | LLM wants to discover projects before acting | Add `adv_get_available_projects` to `expectedTools` |
 
 ---
 
@@ -740,7 +931,12 @@ Test Failed
 tests/eval/
 ├── eval-config.ts          # Configuration: API keys, model, thresholds
 ├── eval-discovery.ts       # Dynamic data discovery from Zebrunner
-├── eval-prompts.ts         # 100 structured prompt definitions (76 positive + 24 negative)
+├── eval-prompts.ts         # 197 structured prompt definitions (default + cloud suites)
+├── eval-widget-prompts.ts  # Widget routing prompts (v9.2.3+)
+├── eval-hub-prompts.ts     # Hub tools + pass-rate views (v9.2.4)
+├── eval-authoring-prompts.ts # Authoring trend widget (v9.2.5)
+├── eval-authoring-tools.ts # Authoring wizard routing (v9.2.7)
+├── eval-test-impact-tools.ts # Test impact routing (v9.2.8)
 ├── eval-mcp-client.ts      # MCP server lifecycle + JSON-RPC client
 ├── eval-judges.ts          # Tool selection, arg check, LLM judge
 ├── eval-report.ts          # Result aggregation, scorecard, JSON/MD output
@@ -772,7 +968,7 @@ The eval suite is **excluded from `npm run test:all`** to prevent accidental LLM
 | Term | Definition |
 |------|------------|
 | **MCP** | Model Context Protocol — a standard for connecting AI assistants to external tools |
-| **Tool** | A single function exposed by the MCP server (e.g., `list_test_suites`) |
+| **Tool** | A single function exposed by the MCP server (e.g., `adv_list_test_suites`) |
 | **Tool Selection** | The LLM's decision about which tool to call for a given user prompt |
 | **Argument Keys** | The parameter names a tool expects (e.g., `project_key`, `suite_id`) |
 | **Zod Schema** | TypeScript schema library used to define tool input parameters |
@@ -788,4 +984,4 @@ The eval suite is **excluded from `npm run test:all`** to prevent accidental LLM
 
 ---
 
-*Last Updated: April 2026*
+*Last Updated: v9.2.8 - August 2026*

@@ -1,4 +1,4 @@
-# MCP Zebrunner: Executive Summary
+# Advanced Zebrunner MCP Server — Executive Summary
 
 **Author:** Maksim Sarychau
 
@@ -6,7 +6,7 @@
 
 ## Overview
 
-MCP Zebrunner is a bridge between Zebrunner and AI assistants (Claude, Cursor, ChatGPT, IntelliJ IDEA) that enables natural‑language access to test data, analysis, and reporting. It reduces manual navigation, standardizes output, and accelerates decision‑making across QA, engineering, and leadership.
+The Advanced Zebrunner MCP Server (npm package `mcp-zebrunner`) is a bridge between Zebrunner and AI assistants (Claude, Cursor, ChatGPT, IntelliJ IDEA) that enables natural‑language access to test data, analysis, and reporting. It reduces manual navigation, standardizes output, and accelerates decision‑making across QA, engineering, and leadership. It complements Zebrunner's official hosted MCP (beta) and can be installed side-by-side with it; the two servers expose disjoint tool namespaces thanks to the `adv_` prefix used by this server.
 
 ---
 
@@ -49,7 +49,7 @@ MCP Zebrunner provides a natural‑language interface for test management. Inste
 
 ### 📋 Test Case Management
 - Retrieve, search, and filter test cases  
-- **Create and update** test cases and suites via natural language (Beta)  
+- **Create and update** test cases and suites via natural language  
 - Validate quality against best practices  
 - AI‑powered improvement suggestions  
 - Duplicate detection (exact and semantic)
@@ -107,8 +107,10 @@ MCP Zebrunner provides a natural‑language interface for test management. Inste
 - ⚠️ **MCP Registry** — publication in progress
 
 ### Scale
-- **60 tools** across test management, mutation, and reporting  
+- **79** `adv_*` tools in [`tools.json`](../tools.json) (**73** inline smoke-regression registrations + **6** handler-module tools)  
+- **22** MCP prompts (e.g. `/pass-rate`, `/jira-automation-plan`) and **14** resources  
 - **Multiple integrations** — Claude Desktop, Cursor, ChatGPT Desktop, IntelliJ IDEA, Docker  
+- **Artifact-aware failure analysis** (v9.4.5) — page sources, logs and links attached by automation are readable and used in root-cause analysis  
 - **Rules engine** for quality validation  
 - **Multiple output formats** — JSON, Markdown, Jira‑ready
 
@@ -183,7 +185,7 @@ Planned enhancements:
 
 - **Installation Guide:** [INSTALL-GUIDE.md](../INSTALL-GUIDE.md)
 - **npm Guide:** [MCP_NPM_INSTALLATION_GUIDE.md](../MCP_NPM_INSTALLATION_GUIDE.md)
-- **Docker Guide:** [DOCKER_USAGE.md](DOCKER_USAGE.md)
+- **Docker & Compose:** [README Usage Methods](../README.md#-usage-methods) — STDIO and HTTP modes; see [`docker-compose.yml`](../docker-compose.yml) and [`docker-compose.http.yml`](../docker-compose.http.yml) in the repo root.
 - **Full Tools Catalog:** [TOOLS_CATALOG.md](../TOOLS_CATALOG.md)
 - **Change Log:** [change-logs.md](../change-logs.md)
 
@@ -193,4 +195,4 @@ Planned enhancements:
 
 ---
 
-*Last Updated: April 2026*
+*Last Updated: v9.4.5 - November 2026*

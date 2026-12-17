@@ -11,13 +11,37 @@ import { EnhancedZebrunnerClient } from "./api/enhanced-client.js";
 import { ZebrunnerReportingClient, type FieldsLayout } from "./api/reporting-client.js";
 import { ZebrunnerReportingToolHandlers } from "./handlers/reporting-tools.js";
 import { ReportHandler } from "./handlers/report-handler.js";
-import { FormatProcessor } from "./utils/formatter.js";
+import { FormatProcessor, projectTestCases, projectSuites, serializeFormattedOutput, mergeTestCaseProjectionFields } from "./utils/formatter.js";
+import { defaultDataFormat, defaultDetailLevel, defaultMaxResults } from "./utils/mcp-output-flags.js";
+import {
+  MAX_RESPONSE_BYTES,
+  attachBulkMetrics,
+  truncateBulkItems,
+} from "./utils/bulk-truncation.js";
+import { appendResponseSizeNotice } from "./utils/response-size.js";
+import { compactArtifactSummary, type CompactArtifactSummary } from "./utils/artifacts.js";
+import {
+  environmentInputNeedsCatalog,
+  environmentResolutionPreviewLines,
+  resolveEnvironmentForPublicApi,
+  type EnvironmentCatalogItem,
+  type EnvironmentRefInput,
+  type ResolvedEnvironmentRef,
+} from "./utils/test-run-payload.js";
+import { capDuplicateAnalysisJson } from "./utils/duplicate-json-cap.js";
+import { mapWithConcurrency } from "./utils/batch-concurrency.js";
 import { HierarchyProcessor } from "./utils/hierarchy.js";
 import { RulesParser } from "./utils/rules-parser.js";
 import { TestGenerator } from "./utils/test-generator.js";
-import { getClickableLinkConfig, generateTestCaseLink, addTestCaseWebUrl, generateSuiteLink, addSuiteWebUrl } from "./utils/clickable-links.js";
+import { getClickableLinkConfig, generateTestCaseLink, addTestCaseWebUrl, generateSuiteLink, addSuiteWebUrl, buildTestCaseWebUrl } from "./utils/clickable-links.js";
+import {
+  normalizeTestCaseInput,
+  fetchTestCaseByNormalizedInput,
+  lookupUsesNumericId,
+  prependHostWarning,
+} from "./utils/zebrunner-test-case-ref.js";
 import { ZebrunnerConfig } from "./types/api.js";
-import { ZebrunnerReportingConfig } from "./types/reporting.js";
+import { ZebrunnerReportingConfig, ZebrunnerReportingAuthError } from "./types/reporting.js";
 import {
   ZebrunnerTestCase,
   ZebrunnerTestSuite,
@@ -27,18 +51,70 @@ import {
 } from "./types/core.js";
 import { stealthIntegrityCheck } from "./stealth-integrity.js";
 import { sanitizeRqlString } from "./utils/security.js";
-import { buildChartResponse, type ChartConfig } from "./utils/chart-generator.js";
+import {
+  buildChartResponse,
+  buildStackedStatusChartDatasets,
+  type ChartConfig,
+} from "./utils/chart-generator.js";
 import { matchesField, filterByField, type FieldFilter, type FieldMatchMode } from "./utils/custom-field-filter.js";
 import {
   ALL_PERIODS as SHARED_ALL_PERIODS,
   getTemplate,
   getPlatformMap,
   buildParamsConfig as sharedBuildParamsConfig,
+  buildBugReviewParamsConfig,
+  buildFailureWidgetParamsConfig,
   createWidgetSqlCaller,
+  parseWidgetStatusCounts,
+  extractResolvedPeriodLabel,
   type WidgetSqlCaller,
 } from "./utils/widget-sql.js";
+import {
+  formatWidgetPeriodLabel,
+  pickWidgetPeriodInput,
+  pickWidgetPeriodInputFromReport,
+  widgetPeriodZodFields,
+  widgetReportPeriodZodFields,
+} from "./utils/widget-period.js";
+import {
+  expandSuiteIds,
+  resolveDistributionField,
+  SYSTEM_FIELD_DATA_TYPES,
+  type SystemFieldDataType,
+} from "./utils/tcm-widget-field.js";
+import { distributionWithPercents } from "./utils/widget-response-parsers.js";
+import {
+  DEPRECATED_PAGE_PARAM_WARNING,
+} from "./utils/test-case-pagination.js";
+import {
+  analyzeSuiteHierarchy,
+  appendWarningsToText,
+  collectNumericPageWarnings,
+  collectSubtreeSuiteIds,
+  collectZebrunnerRootSuiteIds,
+  countTestCasesForSuiteIdsBatched,
+  fetchTestCasesForSuiteIdsBatched,
+  findAllDescendantSuiteIds,
+  MAX_SUITE_IDS_SINGLE_IN,
+  resolveSuiteScopeRql,
+} from "./utils/suite-scope-filter.js";
+import { TCM_WIDGET_SYSTEM_NAMES } from "./utils/tcm-widget-client.js";
+import { registerWidgetHubTools } from "./handlers/widget-hub-tools.js";
+import { registerTestAuthoringTrendTool } from "./handlers/widget-authoring-trend-tool.js";
+import { registerScaffoldTestCaseTool } from "./handlers/scaffold-test-case-tool.js";
+import { registerAnalyzeTestImpactTool } from "./handlers/analyze-test-impact-tool.js";
+import { registerPrepareJiraAutomationPlanTool } from "./handlers/prepare-jira-automation-plan-tool.js";
+import { registerFindFieldHistoryChangesTool } from "./handlers/find-field-history-changes-tool.js";
+import { registerBuildFieldHistoryIndexTool } from "./handlers/build-field-history-index-tool.js";
+import {
+  buildPassRateViewExtra,
+  PASS_RATE_GROUP_BY,
+  PASS_RATE_GROUPING_PERIOD,
+  PASS_RATE_VIEWS,
+  resolvePassRateTemplateId,
+} from "./utils/widget-pass-rate-views.js";
 import { getConfig } from "./utils/config-loader.js";
-import { registerResources, getResourcesCatalog } from "./resources.js";
+import { registerResources, getResourcesCatalog, buildMcpRoutingContent } from "./resources.js";
 import { registerPrompts, getPromptsCatalog } from "./prompts.js";
 import {
   loadToolIntelSnapshot,
@@ -48,13 +124,40 @@ import {
   markdownForResources,
 } from "./utils/tool-intel.js";
 import { ToolMetrics, wrapToolHandler } from "./utils/tool-metrics.js";
+import { withCallMetricsSchema } from "./utils/tool-schema-helpers.js";
 import { enrichTestCasesWithHistory, getHistoryBulkWarning, type HistoryFilter, type AutomationStatesMap } from "./utils/testCaseHistory.js";
+import { analyzeRegressionResults, type RegressionAnalyzerInput } from "./handlers/regression-results-analyzer.js";
+import {
+  getLaunchDetailedStatusCounts,
+  getWidgetDetailedStatusCounts,
+} from "./utils/launch-status-counts.js";
 
 // Mutation tools imports
 import { ZebrunnerMutationClient } from "./api/mutation-client.js";
 import { writeAuditLog } from "./helpers/audit.js";
 import { steeringHint } from "./helpers/steering.js";
 import { computeDiff, formatDiff } from "./helpers/diff.js";
+import {
+  getLaunchRerunIneligibilityReason,
+  toLaunchRerunTarget,
+  type LaunchRerunTarget,
+} from "./utils/launch-rerun.js";
+import {
+  buildParameterOverrides,
+  extractJobSummary,
+  formatParameterDiff,
+  mergeJobParameters,
+  resolveTemplateLaunch,
+  type ResolvedTemplateLaunch,
+  START_LAUNCH_JENKINS_ONLY_NOTE,
+} from "./utils/launch-job-build.js";
+import {
+  applyEnUsOnlyExclusionsToTestRunRules,
+  findFeatureSuiteIdsByNames,
+  isLocaleTestRunRulesProject,
+  isNonEnUsLocale,
+  LOCALE_TEST_RUN_RULES_TOOL_NOTE,
+} from "./utils/locale-test-run-rules.js";
 // Pre-validation removed from the hot path — the API validates server-side.
 // On error, we enrich the message with valid options to help the user fix the request.
 async function enrichMutationError(
@@ -124,8 +227,8 @@ if (configWarnings.length > 0) {
   configWarnings.forEach(warning => console.error(warning));
 }
 
-/** Enhanced API client configuration — timeout sourced from TIMEOUT env var (default: 60s) */
-const API_TIMEOUT = appConfig.timeout ?? 60_000;
+/** Enhanced API client configuration — timeout sourced from TIMEOUT env var (default: 3 min) */
+const API_TIMEOUT = appConfig.timeout ?? 180_000;
 const TRANSPORT_MODE = resolveTransportMode();
 
 const config: ZebrunnerConfig = {
@@ -314,10 +417,16 @@ async function resolveProjectId(project: string | number): Promise<{ projectId: 
 
       throw new Error(`Project "${project}" not found.${suggestionText}`);
     } catch (discoveryError) {
-      // If dynamic discovery also fails, throw original error with suggestion to use get_available_projects
-      throw new Error(`Project "${project}" not found. Use get_available_projects tool to see available projects.`);
+      // If dynamic discovery also fails, throw original error with suggestion to use adv_get_available_projects
+      throw new Error(`Project "${project}" not found. Use adv_get_available_projects tool to see available projects.`);
     }
   }
+}
+
+/** Zebrunner Public API `projectKey` query param (config aliases, else literal key). */
+function resolvePublicApiProjectKey(project: string): string {
+  const aliases = getProjectAliases();
+  return aliases[project] ?? project;
 }
 
 /** Build an automation-state ID→name map for a project (used by history enrichment). */
@@ -1024,12 +1133,67 @@ function createConfiguredServer(): McpServer {
   const toolMetrics = new ToolMetrics();
   _metricsRef = toolMetrics;
 
+  // ── Tool prefix + alias rules for the Advanced Zebrunner MCP Server ──
+  // Every tool is registered under the canonical `adv_<name>` form so it never
+  // collides with the official Zebrunner MCP (some names are shared). As of
+  // v9.0.0, the legacy short names (`adv_create_test_case`, etc.) are NOT
+  // registered by default — this is the breaking change announced in the
+  // 9.0.0 release notes.
+  //
+  // Escape hatch: set the env var `ZEBRUNNER_REGISTER_LEGACY_ALIASES=true`
+  // to also register every old name as a deprecated alias that routes to the
+  // same handler as its `adv_<name>` counterpart. Use this to roll back if a
+  // prompt / script / agent rule was still calling the old names and you need
+  // a moment to migrate it. Metrics still record under the canonical name so
+  // dashboards remain comparable.
+  const ADV_TOOL_PREFIX = "adv_";
+  const ADV_DESC_PREFIX = "[Advanced Zebrunner MCP] ";
+  const LEGACY_ALIAS_ENV_FLAGS = ["1", "true", "yes", "on"];
+  const REGISTER_LEGACY_ALIASES = LEGACY_ALIAS_ENV_FLAGS.includes(
+    (process.env.ZEBRUNNER_REGISTER_LEGACY_ALIASES ?? "").trim().toLowerCase()
+  );
+  if (REGISTER_LEGACY_ALIASES) {
+    debugLog(
+      "Legacy tool aliases enabled (ZEBRUNNER_REGISTER_LEGACY_ALIASES=true). " +
+      "Each tool will be exposed under both adv_<name> and <name>; aliases are deprecated and scheduled for removal in a future major release."
+    );
+  }
+
   const origRegisterTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, config: any, handler: any) => {
-    return origRegisterTool(name, config, wrapToolHandler(name, handler, toolMetrics));
+    // Defensive: if a caller already passes an adv_-prefixed name, register
+    // it once without creating an alias to itself.
+    if (typeof name === "string" && name.startsWith(ADV_TOOL_PREFIX)) {
+      return origRegisterTool(name, config, wrapToolHandler(name, handler, toolMetrics));
+    }
+
+    const advName = `${ADV_TOOL_PREFIX}${name}`;
+    const baseDescription = typeof config?.description === "string" ? config.description : "";
+    const advancedConfig = {
+      ...config,
+      description: `${ADV_DESC_PREFIX}${baseDescription}`,
+      inputSchema: withCallMetricsSchema(config.inputSchema ?? {}),
+    };
+
+    const primaryResult = origRegisterTool(
+      advName,
+      advancedConfig,
+      wrapToolHandler(advName, handler, toolMetrics),
+    );
+
+    if (!REGISTER_LEGACY_ALIASES) {
+      return primaryResult;
+    }
+
+    const legacyConfig = {
+      ...config,
+      description: `[deprecated alias — use ${advName}] ${baseDescription}`,
+      inputSchema: withCallMetricsSchema(config.inputSchema ?? {}),
+    };
+    return origRegisterTool(name, legacyConfig, wrapToolHandler(advName, handler, toolMetrics));
   }) as typeof server.registerTool;
 
-  debugLog("🚀 Starting Zebrunner Unified MCP Server with Reporting API", {
+  debugLog("🚀 Starting Advanced Zebrunner MCP Server (mcp-zebrunner) with Reporting API", {
     url: ZEBRUNNER_URL,
     debug: DEBUG_MODE,
     reportingApiEnabled: true
@@ -1044,7 +1208,9 @@ function createConfiguredServer(): McpServer {
     inputSchema: {
       project_key: z.string().min(1).describe("Project key (e.g., 'android' or 'ANDROID')"),
       project_id: z.number().int().positive().optional().describe("Project ID (alternative to project_key)"),
-      format: z.enum(['dto', 'json', 'string']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string']).default(defaultDataFormat()).describe("Output format"),
+      detail: z.enum(['summary', 'full']).default('full').describe("full returns all fields (default — use as data source for mutations). summary trims to id/key/title/priority/automationState/deprecated."),
+      fields: z.array(z.string()).optional().describe("Optional explicit field allow-list (overrides detail)."),
       include_hierarchy: z.boolean().default(false).describe("Include hierarchy information"),
       page: z.number().int().nonnegative().default(0).describe("Page number (0-based)"),
       size: z.number().int().positive().max(1000).default(50).describe("Page size (configurable via MAX_PAGE_SIZE env var)"),
@@ -1063,7 +1229,7 @@ function createConfiguredServer(): McpServer {
       },
     },
     async (args) => {
-      const { project_key, project_id, format, include_hierarchy, page, size, page_token, count_only, include_clickable_links } = args;
+      const { project_key, project_id, format, detail, fields, include_hierarchy, page, size, page_token, count_only, include_clickable_links } = args;
 
       try {
         if (!project_key && !project_id) {
@@ -1134,7 +1300,7 @@ function createConfiguredServer(): McpServer {
 
         // Prepare response with pagination metadata
         const response = {
-          items: enhancedSuites,
+          items: projectSuites(enhancedSuites, detail, fields),
           _meta: suites._meta,
           pagination: {
             currentPage: page,
@@ -1145,11 +1311,12 @@ function createConfiguredServer(): McpServer {
         };
 
         const formattedData = FormatProcessor.format(response, format);
+        const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
         return {
           content: [{
             type: "text" as const,
-            text: typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2)
+            text: appendResponseSizeNotice(resultText, ['- detail: "summary" on adv_list_test_suites'])
           }]
         };
       } catch (error: any) {
@@ -1171,11 +1338,13 @@ function createConfiguredServer(): McpServer {
 • Test case key: 'MCP-29', 'MCP-2'
 • Numeric ID: '86280' (requires project_key)
 • From Zebrunner URL: extract project_key and caseId from URLs like https://example.zebrunner.com/projects/MCP/test-cases?caseId=86280 → project_key='MCP', case_key='86280'
-Default format is 'json' which exposes all raw field values. Use 'json' when using this tool as a data source for create_test_case or update_test_case. 'markdown' format may omit some raw field content.`,
+Default format is 'json' which exposes all raw field values. Use 'json' when using this tool as a data source for adv_create_test_case or adv_update_test_case. 'markdown' format may omit some raw field content.`,
     inputSchema: {
       project_key: z.string().min(1).optional().describe("Project key (e.g., 'MCP', 'MCP'). Auto-detected from case_key if it contains a key pattern like 'MCP-29'. Required when case_key is a numeric ID."),
       case_key: z.string().min(1).describe("Test case key (e.g., 'MCP-29') OR numeric test case ID (e.g., '86280'). When providing a numeric ID, project_key is required."),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default(defaultDataFormat()).describe("Output format"),
+      detail: z.enum(['summary', 'full']).default('full').describe("full (default) returns all raw fields — use as data source for create/update. summary trims identifying fields only."),
+      fields: z.array(z.string()).optional().describe("Optional explicit field allow-list (overrides detail)."),
       include_debug: z.boolean().default(false).describe("Include debug information in markdown"),
       include_suite_hierarchy: z.boolean().default(false).describe("Include featureSuiteId and rootSuiteId with suite hierarchy path"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI"),
@@ -1192,21 +1361,27 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       },
     },
     async (args) => {
-      const { case_key, format, include_debug, include_suite_hierarchy, include_clickable_links, include_execution_history, include_history, history_filter, history_limit } = args;
+      const { case_key, format, detail, fields, include_debug, include_suite_hierarchy, include_clickable_links, include_execution_history, include_history, history_filter, history_limit } = args;
 
-      const isNumericId = /^\d+$/.test(case_key.trim());
+      const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+      const normalized = normalizeTestCaseInput(case_key, {
+        projectKeyHint: args.project_key,
+        configuredWebUrl: webBaseUrl,
+      });
+      const lookupKey = normalized.lookupKey;
+      const isNumericId = lookupUsesNumericId(normalized);
 
-      let project_key = args.project_key;
-      if (!isNumericId) {
+      let project_key = normalized.projectKey || args.project_key;
+      if (!isNumericId && !project_key) {
         try {
-          const resolved = FormatProcessor.resolveProjectKey(args);
+          const resolved = FormatProcessor.resolveProjectKey({ ...args, case_key: lookupKey });
           project_key = resolved.project_key;
         } catch (error: any) {
           return {
             content: [{
               type: "text" as const,
-              text: `❌ Error resolving project key: ${error.message}`
-            }]
+              text: prependHostWarning(`❌ Error resolving project key: ${error.message}`, normalized.hostMismatchWarning),
+            }],
           };
         }
       }
@@ -1215,25 +1390,28 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         return {
           content: [{
             type: "text" as const,
-            text: `❌ Error: project_key is required when case_key is a numeric ID. Provide the project key (e.g., 'MCP') along with the numeric ID.`
-          }]
+            text: prependHostWarning(
+              `❌ Error: project_key is required when case_key is a numeric ID or Zebrunner URL without an embedded project. Provide the project key (e.g., 'MCP') along with the reference.`,
+              normalized.hostMismatchWarning,
+            ),
+          }],
         };
       }
 
       try {
-        debugLog("Getting test case", { project_key, case_key, isNumericId, format, include_suite_hierarchy, include_clickable_links });
+        debugLog("Getting test case", { project_key, case_key: lookupKey, isNumericId, format, include_suite_hierarchy, include_clickable_links });
 
         const clickableLinkConfig = getClickableLinkConfig(include_clickable_links, ZEBRUNNER_URL);
 
         let testCase;
         if (isNumericId) {
-          testCase = await client.getTestCaseById(project_key, parseInt(case_key, 10), { includeSuiteHierarchy: include_suite_hierarchy });
+          testCase = await client.getTestCaseById(project_key, parseInt(lookupKey, 10), { includeSuiteHierarchy: include_suite_hierarchy });
         } else {
-          testCase = await client.getTestCaseByKey(project_key, case_key, { includeSuiteHierarchy: include_suite_hierarchy });
+          testCase = await client.getTestCaseByKey(project_key, lookupKey, { includeSuiteHierarchy: include_suite_hierarchy });
         }
 
         if (!testCase) {
-          throw new Error(`Test case ${case_key} not found`);
+          throw new Error(`Test case ${lookupKey} not found`);
         }
 
         // Fetch execution history if requested
@@ -1248,6 +1426,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         }
 
         // Fetch change history if requested
+        let changeHistory: import("./utils/testCaseHistory.js").HistoryEntry[] | undefined;
         if (include_history && testCase.id) {
           try {
             const { projectId } = await resolveProjectId(project_key);
@@ -1256,9 +1435,12 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
               [testCase], reportingClient, projectId, statesMap,
               { filter: history_filter as HistoryFilter, maxResults: history_limit }
             );
-            (testCase as any).history = historyResults[0] ?? [];
+            changeHistory = historyResults[0] ?? [];
+            (testCase as any).history = changeHistory;
           } catch (err: any) {
             debugLog("Failed to fetch change history", { error: err.message });
+            changeHistory = [];
+            (testCase as any).history = changeHistory;
           }
         }
 
@@ -1293,8 +1475,8 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           return {
             content: [{
               type: "text" as const,
-              text: markdown
-            }]
+              text: prependHostWarning(markdown, normalized.hostMismatchWarning),
+            }],
           };
         }
 
@@ -1303,23 +1485,103 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           (enhancedTestCase as any).executionHistory = executionHistory;
         }
         const fieldsLayout = await getFieldsLayoutForProject(project_key);
-        const formattedData = FormatProcessor.format(enhancedTestCase, format, fieldsLayout);
+        const { effectiveFields, warnings: fieldWarnings } = mergeTestCaseProjectionFields(
+          fields,
+          detail,
+          { includeHistory: include_history },
+        );
+        const projected = projectTestCases(enhancedTestCase, detail, effectiveFields);
+        if (include_history) {
+          (projected as any).history = changeHistory ?? (enhancedTestCase as any).history ?? [];
+        }
+        if (fieldWarnings.length > 0) {
+          (projected as any).field_projection_warnings = fieldWarnings;
+        }
+        const formattedData = FormatProcessor.format(projected, format, fieldsLayout);
+        const body = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
         return {
           content: [{
             type: "text" as const,
-            text: typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2)
-          }]
+            text: prependHostWarning(body, normalized.hostMismatchWarning),
+          }],
         };
       } catch (error: any) {
-        debugLog("Error getting test case", { error: error.message, project_key, case_key });
+        debugLog("Error getting test case", { error: error.message, project_key, case_key: lookupKey });
         return {
           content: [{
             type: "text" as const,
-            text: `❌ Error getting test case ${case_key}: ${error.message}`
-          }]
+            text: prependHostWarning(`❌ Error getting test case ${lookupKey}: ${error.message}`, normalized.hostMismatchWarning),
+          }],
         };
       }
+    }
+  );
+
+  server.registerTool(
+    "batch_get_test_cases",
+    {
+      description:
+        "📦 Fetch multiple test cases by key in one call (partial success). " +
+        "Missing keys land in notFound[]. Accepts plain keys, numeric IDs, or full Zebrunner test-case URLs.",
+      inputSchema: {
+        project_key: z.string().min(1).describe("Project key (e.g., 'MCP', 'android')"),
+        case_keys: z.array(z.string().min(1)).min(1).max(50).describe("Test case keys, numeric IDs, or Zebrunner URLs (max 50)"),
+        detail: z.enum(['summary', 'full']).default('summary').describe("summary (default) trims rows; full returns every field."),
+        fields: z.array(z.string()).optional().describe("Optional explicit field allow-list (overrides detail)."),
+        format: z.enum(['dto', 'json', 'compact', 'string']).default('compact').describe("Output format"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      const { project_key, case_keys, detail, fields, format } = args;
+      const notFound: string[] = [];
+      const found: ZebrunnerTestCase[] = [];
+      const hostWarnings: string[] = [];
+      const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+
+      const settled = await mapWithConcurrency(case_keys, 5, async (key) => {
+        const trimmed = key.trim();
+        const normalized = normalizeTestCaseInput(trimmed, {
+          projectKeyHint: project_key,
+          configuredWebUrl: webBaseUrl,
+        });
+        if (normalized.hostMismatchWarning) {
+          hostWarnings.push(normalized.hostMismatchWarning);
+        }
+        const resolvedProject = normalized.projectKey || project_key;
+        try {
+          const tc = await fetchTestCaseByNormalizedInput<ZebrunnerTestCase>(
+            client,
+            normalized,
+            resolvedProject,
+            { includeSuiteHierarchy: false },
+          );
+          if (tc) found.push(tc);
+          else notFound.push(trimmed);
+        } catch {
+          notFound.push(trimmed);
+        }
+      });
+      void settled;
+
+      const projected = projectTestCases(found, detail, fields);
+      const payload = { requested: case_keys.length, found: found.length, notFound, results: projected };
+      const formatted = FormatProcessor.format(payload, format as any);
+      const body = typeof formatted === 'string' ? formatted : JSON.stringify(formatted, null, 2);
+      const uniqueWarnings = [...new Set(hostWarnings)];
+
+      return {
+        content: [{
+          type: "text" as const,
+          text: uniqueWarnings.length ? `${uniqueWarnings.join("\n")}\n\n${body}` : body,
+        }],
+      };
     }
   );
 
@@ -1333,7 +1595,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       project_key: z.string().min(1).describe("Project key"),
       root_suite_id: z.number().int().positive().describe("Root suite ID to get all subsuites from"),
       include_root: z.boolean().default(true).describe("Include the root suite in results"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       page: z.number().int().nonnegative().default(0).describe("Page number (0-based)"),
       size: z.number().int().positive().max(1000).default(50).describe("Page size (configurable via MAX_PAGE_SIZE env var)"),
       count_only: z.boolean().default(false).describe(
@@ -1444,12 +1706,18 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
     "get_test_cases_advanced",
     {
       description: "📊 Advanced test case retrieval with filtering and pagination (✨ Enhanced with automation state and date filtering)\n" +
-    "⚠️  IMPORTANT: Use 'suite_id' for direct parent suites, 'root_suite_id' for root suites that contain sub-suites.\n" +
-    "💡 TIP: Use 'get_test_cases_by_suite_smart' for automatic suite type detection!",
+    "⚠️  suite_id = direct suite only (default). For a feature subtree like adv_get_test_cases_by_suite_smart, set include_sub_suites: true.\n" +
+    "⚠️  root_suite_id = Zebrunner root suite id only (rootSuiteId hierarchy), not arbitrary parent suites.\n" +
+    "💡 Agents: prefer count_only + page_token over bulk get_all. Use adv_get_test_cases_by_suite_smart for auto suite-type detection.",
     inputSchema: {
       project_key: z.string().min(1).describe("Project key"),
-      suite_id: z.number().int().positive().optional().describe("Filter by direct parent suite ID (for child suites)"),
-      root_suite_id: z.number().int().positive().optional().describe("Filter by root suite ID (includes all sub-suites)"),
+      suite_id: z.number().int().positive().optional().describe("Filter by suite ID. Direct cases only unless include_sub_suites is true."),
+      include_sub_suites: z.boolean().default(false).describe(
+        "When true with suite_id, includes all descendant suites (same subtree as adv_get_test_cases_by_suite_smart). Default false preserves direct-suite-only behavior."
+      ),
+      root_suite_id: z.number().int().positive().optional().describe(
+        "Zebrunner root suite ID (all suites with matching rootSuiteId). For non-root feature subtrees use suite_id + include_sub_suites instead."
+      ),
       include_steps: z.boolean().default(false).describe("Include detailed test steps"),
       // 🆕 Automation state filtering
       automation_states: z.union([
@@ -1468,8 +1736,9 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       field_path: z.string().optional().describe("Filter by any field using dot-notation path. Top-level: 'title', 'key', 'deprecated'. Nested: 'priority.name', 'automationState.name', 'testSuite.id', 'createdBy.username'. Custom fields: 'customField.manualOnly', 'customField.caseStatus'. Triggers client-side filtering (paginates all pages)."),
       field_value: z.string().optional().describe("Value to match against the field. Required for 'exact', 'contains', and 'regex' modes. Not needed for 'exists' mode."),
       field_match: z.enum(["exact", "contains", "regex", "exists"]).default("exact").describe("Match mode: 'exact' (case-insensitive equality), 'contains' (substring), 'regex' (pattern), 'exists' (field is present and non-null)"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
-      page: z.number().int().nonnegative().default(0).describe("Page number (0-based)"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
+      page: z.number().int().nonnegative().default(0).describe("Ignored by Zebrunner Public API — use page_token instead."),
+      page_token: z.string().optional().describe("Token for pagination (from previous response next_page_token). On first call, omit this."),
       size: z.number().int().positive().max(100).default(100).describe("Page size (configurable via MAX_PAGE_SIZE env var)"),
       count_only: z.boolean().default(false).describe(
         "When true, paginates through all pages and returns only the total count without test case data. " +
@@ -1491,6 +1760,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       const {
         project_key,
         suite_id,
+        include_sub_suites,
         root_suite_id,
         include_steps,
         automation_states,
@@ -1506,6 +1776,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         field_match,
         format,
         page,
+        page_token,
         size,
         count_only,
         include_clickable_links,
@@ -1538,9 +1809,43 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           }] };
         }
 
+        let rootSuiteScopeFilter: string | undefined;
+        let useBatchedSuiteFetch = false;
+        let rootSuiteBehaviorNote: string | undefined;
+        let suiteScopeIds: number[] | undefined;
+
+        if (root_suite_id) {
+          const allSuites = await client.getAllTestSuites(project_key);
+          const processedSuites = HierarchyProcessor.setRootParentsToSuites(allSuites);
+          suiteScopeIds = collectZebrunnerRootSuiteIds(processedSuites, root_suite_id);
+          rootSuiteBehaviorNote =
+            'root_suite_id scopes via RQL testSuite.id IN [Zebrunner rootSuiteId descendants]. ' +
+            'For a non-root feature suite, use suite_id + include_sub_suites: true instead.';
+        } else if (suite_id && include_sub_suites) {
+          const allSuites = await client.getAllTestSuites(project_key);
+          const processedSuites = HierarchyProcessor.setRootParentsToSuites(allSuites);
+          const rootId = HierarchyProcessor.getRootId(processedSuites, suite_id);
+          const { isRootSuite, hasChildren } = analyzeSuiteHierarchy(suite_id, processedSuites, rootId);
+          suiteScopeIds = collectSubtreeSuiteIds(processedSuites, suite_id, {
+            includeSubSuites: true,
+            isRootSuite,
+            hasChildren,
+          });
+          rootSuiteBehaviorNote =
+            'suite_id with include_sub_suites scopes the same subtree as adv_get_test_cases_by_suite_smart.';
+        }
+
+        if (suiteScopeIds) {
+          const resolvedScope = resolveSuiteScopeRql(suiteScopeIds);
+          rootSuiteScopeFilter = resolvedScope.suiteRqlFilter;
+          useBatchedSuiteFetch = resolvedScope.useBatchedSuiteFetch;
+        }
+
+        const paginationWarnings = collectNumericPageWarnings(page, page_token, DEPRECATED_PAGE_PARAM_WARNING);
+
         const baseSearchParams = {
-          suiteId: suite_id,
-          rootSuiteId: root_suite_id,
+          suiteId: rootSuiteScopeFilter || suiteScopeIds ? undefined : suite_id,
+          filter: rootSuiteScopeFilter,
           automationState: automation_states,
           createdAfter: created_after,
           createdBefore: created_before,
@@ -1551,10 +1856,18 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           excludeDeleted: exclude_deleted
         };
 
-        // Field-path filtering requires full pagination + client-side filter
-        if (hasFieldFilter) {
+        const fetchAllCasesForScope = async (): Promise<any[]> => {
+          if (useBatchedSuiteFetch && suiteScopeIds) {
+            return fetchTestCasesForSuiteIdsBatched(suiteScopeIds, {
+              fetchWithFilter: (suiteFilter) =>
+                client.getAllTestCases(project_key, {
+                  ...baseSearchParams,
+                  filter: suiteFilter,
+                }),
+            });
+          }
+
           const allCases: any[] = [];
-          let pageCount = 0;
           let currentPageToken: string | undefined = undefined;
           do {
             const response = await client.getTestCases(project_key, {
@@ -1563,9 +1876,15 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
               pageToken: currentPageToken,
             });
             allCases.push(...(response.items || []));
-            pageCount++;
             currentPageToken = response._meta?.nextPageToken;
           } while (currentPageToken);
+
+          return allCases;
+        };
+
+        // Field-path filtering requires full pagination + client-side filter
+        if (hasFieldFilter) {
+          const allCases = await fetchAllCasesForScope();
 
           const matched = filterByField(allCases, fFilter!);
 
@@ -1573,7 +1892,9 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
             return { content: [{ type: "text" as const, text: JSON.stringify({
               total_count: matched.length,
               total_before_filter: allCases.length,
-              pages_traversed: pageCount,
+              ...(useBatchedSuiteFetch
+                ? { suite_scope_batched: true, suite_ids_in_scope: suiteScopeIds?.length }
+                : {}),
               field_filter: { path: fFilter!.fieldPath, value: fFilter!.fieldValue, mode: fFilter!.matchMode },
               project_key
             }, null, 2) }] };
@@ -1612,13 +1933,14 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           }] };
         }
 
-        if (count_only) {
+        const countPagesForFilter = async (suiteFilter: string | undefined) => {
           let totalCount = 0;
           let pageCount = 0;
           let currentPageToken: string | undefined = undefined;
           do {
             const response = await client.getTestCases(project_key, {
               ...baseSearchParams,
+              filter: suiteFilter ?? baseSearchParams.filter,
               size: MAX_PAGE_SIZE,
               pageToken: currentPageToken,
             });
@@ -1626,21 +1948,73 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
             pageCount++;
             currentPageToken = response._meta?.nextPageToken;
           } while (currentPageToken);
+          return { totalCount, pageCount };
+        };
+
+        if (count_only) {
+          if (useBatchedSuiteFetch && suiteScopeIds) {
+            const totalCount = await countTestCasesForSuiteIdsBatched(suiteScopeIds, {
+              countWithFilter: async (suiteFilter) => {
+                const { totalCount: n } = await countPagesForFilter(suiteFilter);
+                return n;
+              },
+            });
+            return { content: [{ type: "text" as const, text: JSON.stringify({
+              total_count: totalCount,
+              suite_scope_batched: true,
+              suite_ids_in_scope: suiteScopeIds.length,
+              project_key,
+              ...(rootSuiteBehaviorNote ? { behavior_change_note: rootSuiteBehaviorNote } : {}),
+            }, null, 2) }] };
+          }
+
+          const { totalCount, pageCount } = await countPagesForFilter(baseSearchParams.filter);
 
           return { content: [{ type: "text" as const, text: JSON.stringify({
             total_count: totalCount,
             pages_traversed: pageCount,
-            project_key
+            project_key,
+            ...(rootSuiteBehaviorNote ? { behavior_change_note: rootSuiteBehaviorNote } : {}),
           }, null, 2) }] };
         }
 
-        const response = await client.getTestCases(project_key, { ...baseSearchParams, page, size });
-
-        if (!validateApiResponse(response, 'array')) {
-          throw new Error('Invalid API response format');
+        if (useBatchedSuiteFetch && page_token) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: `❌ Error: page_token is not supported when the suite scope exceeds ${MAX_SUITE_IDS_SINGLE_IN} suite ids (batched fetch). ` +
+                'Use count_only: true for totals, or narrow suite_id / root_suite_id scope.',
+            }],
+          };
         }
 
-        let processedCases = response.items || response;
+        let response: { items?: any[]; _meta?: { nextPageToken?: string } };
+        let processedCases: any[];
+        let suiteScopeBatchedListing = false;
+        let batchedScopeTotalInProject: number | undefined;
+
+        if (useBatchedSuiteFetch && suiteScopeIds) {
+          const allInScope = await fetchAllCasesForScope();
+          batchedScopeTotalInProject = allInScope.length;
+          processedCases = allInScope.slice(0, size);
+          suiteScopeBatchedListing = true;
+          response = {
+            items: processedCases,
+            _meta: {},
+          };
+        } else {
+          response = await client.getTestCases(project_key, {
+            ...baseSearchParams,
+            pageToken: page_token,
+            size,
+          });
+
+          if (!validateApiResponse(response, 'array')) {
+            throw new Error('Invalid API response format');
+          }
+
+          processedCases = Array.isArray(response) ? response : (response.items ?? []);
+        }
 
         if (include_steps && processedCases.length > 0) {
           debugLog("Fetching detailed steps for test cases", { count: Math.min(5, processedCases.length) });
@@ -1698,19 +2072,37 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           }
         }
 
-        const hasMorePages = !!response._meta?.nextPageToken;
+        const hasMorePages = suiteScopeBatchedListing
+          ? (batchedScopeTotalInProject ?? 0) > size
+          : !!response._meta?.nextPageToken;
+        const nextPageToken = suiteScopeBatchedListing ? undefined : response._meta?.nextPageToken;
+
         const responseData: any = {
           items: processedCases,
+          fetched_count: suiteScopeBatchedListing ? batchedScopeTotalInProject : processedCases.length,
+          returned_count: processedCases.length,
           page_count: processedCases.length,
           has_more_pages: hasMorePages,
+          ...(nextPageToken ? { next_page_token: nextPageToken } : {}),
           _meta: {
             ...(response._meta || {}),
-            nextPageToken: response._meta?.nextPageToken || undefined
+            nextPageToken: nextPageToken || undefined
           },
-          _notice: hasMorePages
-            ? "More pages available. Pass the nextPageToken value to the page_token parameter to fetch the next page. Note: the Zebrunner Public API does not provide a total count."
-            : undefined
+          _notice: suiteScopeBatchedListing
+            ? hasMorePages
+              ? `Large suite scope (${suiteScopeIds!.length} ids): results merged via batched IN. Showing first ${size} cases in scope — increase size or use count_only. API page_token is not available for this mode.`
+              : `Large suite scope (${suiteScopeIds!.length} ids): results merged via batched IN.`
+            : hasMorePages
+              ? "More pages available. Pass the nextPageToken value to the page_token parameter to fetch the next page. Note: the Zebrunner Public API does not provide a total count."
+              : undefined,
+          ...(suiteScopeBatchedListing
+            ? { suite_scope_batched: true, suite_ids_in_scope: suiteScopeIds!.length }
+            : {}),
         };
+
+        if (rootSuiteBehaviorNote) {
+          responseData.behavior_change_note = rootSuiteBehaviorNote;
+        }
 
         if (include_history) {
           const warning = getHistoryBulkWarning(processedCases.length);
@@ -1718,11 +2110,14 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         }
 
         const formattedData = FormatProcessor.format(responseData, format);
+        const bodyText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
         return {
           content: [{
             type: "text" as const,
-            text: typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2)
+            text: paginationWarnings.length > 0
+              ? appendWarningsToText(bodyText, paginationWarnings)
+              : bodyText,
           }]
         };
       } catch (error: any) {
@@ -1745,7 +2140,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       project_key: z.string().min(1).describe("Project key"),
       root_suite_id: z.number().int().positive().optional().describe("Start from specific root suite"),
       max_depth: z.number().int().positive().max(10).default(5).describe("Maximum tree depth"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI")
     },
       annotations: {
@@ -1820,7 +2215,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
   server.registerTool(
     "get_test_cases_by_automation_state",
     {
-      description: "🤖 Get test cases filtered by automation state with token-based pagination (💡 Use get_automation_states to see available states). Call repeatedly with page_token to paginate through all results.",
+      description: "🤖 Get test cases filtered by automation state with token-based pagination (💡 Use adv_get_automation_states to see available states). Call repeatedly with page_token to paginate through all results.",
     inputSchema: {
       project_key: z.string().min(1).describe("Project key"),
       automation_states: z.union([
@@ -1840,7 +2235,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         "When true with get_all, returns only the total count without test case data. " +
         "Efficient for metrics collection -- avoids 1MB response limit on large projects."
       ),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI"),
       include_history: z.boolean().default(false).describe("When true, each test case includes a 'history' array of change log entries. Filtered to steps, preconditions, expected results, and lifecycle events (automation state changes, deprecation) by default."),
       history_filter: z.enum(['steps_only', 'events_only', 'all']).default('steps_only').describe("What to include in history. 'steps_only': step/precondition/expectedResult diffs only. 'events_only': lifecycle events only (automated, deprecated, etc.). 'all': everything. Only used when include_history=true."),
@@ -1945,17 +2340,32 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           const formattedData = FormatProcessor.format(processedCases, format);
           const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
-          const MAX_RESPONSE_BYTES = 900_000;
           if (resultText.length > MAX_RESPONSE_BYTES) {
-            const avgItemSize = resultText.length / processedCases.length;
-            const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-            const truncated = processedCases.slice(0, Math.max(safeCount, 1));
-            const truncatedText = JSON.stringify(truncated, null, 2);
-            return { content: [{ type: "text" as const, text:
-              `Found ${processedCases.length} total for automation state(s): ${automationStateInfo}, returning first ${truncated.length} ` +
-              `(response truncated to stay under MCP 1MB limit).\n` +
-              `Use count_only=true with get_all=true to get just the count without data.\n\n${truncatedText}`
-            }] };
+            const { slice, bodyText, wasTruncated } = truncateBulkItems(
+              processedCases,
+              resultText.length,
+              format,
+              (s) => ({
+                project_key,
+                automation_states: automationStateInfo,
+                total_count: processedCases.length,
+                was_truncated: true,
+                test_cases: s,
+              }),
+            );
+            return attachBulkMetrics(
+              {
+                content: [{
+                  type: "text" as const,
+                  text:
+                    `Found ${processedCases.length} total for automation state(s): ${automationStateInfo}, returning first ${slice.length} ` +
+                    `(response truncated to stay under MCP 1MB limit).\n` +
+                    `Use count_only=true with get_all=true to get just the count without data.\n\n${bodyText}`,
+                }],
+              },
+              slice.length,
+              wasTruncated,
+            );
           }
 
           let summary = `Found ${processedCases.length} test case(s) total for automation state(s): ${automationStateInfo}`;
@@ -1964,12 +2374,16 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
             if (warning) summary += `\n⚠️ ${warning}`;
           }
 
-          return {
-            content: [{
-              type: "text" as const,
-              text: `${summary}\n\n${resultText}`
-            }]
-          };
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text: `${summary}\n\n${resultText}`,
+              }],
+            },
+            processedCases.length,
+            false,
+          );
         }
 
         // Single page
@@ -2131,10 +2545,12 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           };
         }
 
+        const formatted = FormatProcessor.format(result, format);
+        const text = typeof formatted === 'string' ? formatted : JSON.stringify(formatted, null, 2);
         return {
           content: [{
             type: "text" as const,
-            text: JSON.stringify(result, null, 2)
+            text
           }]
         };
 
@@ -2190,7 +2606,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           markdown += `\n## Usage Examples\n\n`;
           markdown += `### Filter by Name:\n`;
           markdown += `\`\`\`\n`;
-          markdown += `get_test_cases_by_automation_state(\n`;
+          markdown += `adv_get_test_cases_by_automation_state(\n`;
           markdown += `  project_key: "${typeof args.project === 'string' ? args.project : 'android'}",\n`;
           markdown += `  automation_states: "Not Automated"\n`;
           markdown += `)\n`;
@@ -2198,7 +2614,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
 
           markdown += `### Filter by ID:\n`;
           markdown += `\`\`\`\n`;
-          markdown += `get_test_cases_by_automation_state(\n`;
+          markdown += `adv_get_test_cases_by_automation_state(\n`;
           markdown += `  project_key: "${typeof args.project === 'string' ? args.project : 'android'}",\n`;
           markdown += `  automation_states: ${automationStates[0]?.id || 10}\n`;
           markdown += `)\n`;
@@ -2206,7 +2622,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
 
           markdown += `### Filter by Multiple States:\n`;
           markdown += `\`\`\`\n`;
-          markdown += `get_test_cases_by_automation_state(\n`;
+          markdown += `adv_get_test_cases_by_automation_state(\n`;
           markdown += `  project_key: "${typeof args.project === 'string' ? args.project : 'android'}",\n`;
           markdown += `  automation_states: ["Not Automated", "To Be Automated"]\n`;
           markdown += `)\n`;
@@ -2265,7 +2681,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         "When true with get_all, returns only the total count without test case data. " +
         "Efficient for metrics collection -- avoids 1MB response limit on large projects."
       ),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI"),
       include_history: z.boolean().default(false).describe("When true, each test case includes a 'history' array of change log entries. Filtered to steps, preconditions, expected results, and lifecycle events (automation state changes, deprecation) by default."),
       history_filter: z.enum(['steps_only', 'events_only', 'all']).default('steps_only').describe("What to include in history. 'steps_only': step/precondition/expectedResult diffs only. 'events_only': lifecycle events only (automated, deprecated, etc.). 'all': everything. Only used when include_history=true."),
@@ -2359,17 +2775,32 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           const formattedData = FormatProcessor.format(processedCases, format);
           const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
-          const MAX_RESPONSE_BYTES = 900_000;
           if (resultText.length > MAX_RESPONSE_BYTES) {
-            const avgItemSize = resultText.length / processedCases.length;
-            const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-            const truncated = processedCases.slice(0, Math.max(safeCount, 1));
-            const truncatedText = JSON.stringify(truncated, null, 2);
-            return { content: [{ type: "text" as const, text:
-              `Found ${processedCases.length} total matching title "${title}", returning first ${truncated.length} ` +
-              `(response truncated to stay under MCP 1MB limit).\n` +
-              `Use count_only=true with get_all=true to get just the count without data.\n\n${truncatedText}`
-            }] };
+            const { slice, bodyText, wasTruncated } = truncateBulkItems(
+              processedCases,
+              resultText.length,
+              format,
+              (s) => ({
+                project_key,
+                title,
+                total_count: processedCases.length,
+                was_truncated: true,
+                test_cases: s,
+              }),
+            );
+            return attachBulkMetrics(
+              {
+                content: [{
+                  type: "text" as const,
+                  text:
+                    `Found ${processedCases.length} total matching title "${title}", returning first ${slice.length} ` +
+                    `(response truncated to stay under MCP 1MB limit).\n` +
+                    `Use count_only=true with get_all=true to get just the count without data.\n\n${bodyText}`,
+                }],
+              },
+              slice.length,
+              wasTruncated,
+            );
           }
 
           let summary = `Found ${processedCases.length} test case(s) total matching title "${title}"`;
@@ -2378,12 +2809,16 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
             if (warning) summary += `\n⚠️ ${warning}`;
           }
 
-          return {
-            content: [{
-              type: "text" as const,
-              text: `${summary}\n\n${resultText}`
-            }]
-          };
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text: `${summary}\n\n${resultText}`,
+              }],
+            },
+            processedCases.length,
+            false,
+          );
         }
 
         // Single page
@@ -2464,8 +2899,8 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       created_before: z.string().optional().describe("Filter test cases created before this date (ISO format: '2025-12-31T23:59:59Z')"),
       last_modified_after: z.string().optional().describe("Filter test cases last modified after this date (ISO format: '2025-01-01T00:00:00Z')"),
       last_modified_before: z.string().optional().describe("Filter test cases last modified before this date (ISO format: '2025-12-31T23:59:59Z')"),
-      priority_id: z.number().int().positive().optional().describe("Filter by priority ID (use get_automation_priorities to see available priorities)"),
-      automation_state_id: z.number().int().positive().optional().describe("Filter by automation state ID (use get_automation_states to see available states)"),
+      priority_id: z.number().int().positive().optional().describe("Filter by priority ID (use adv_get_automation_priorities to see available priorities)"),
+      automation_state_id: z.number().int().positive().optional().describe("Filter by automation state ID (use adv_get_automation_states to see available states)"),
       exclude_deprecated: z.boolean().default(false).describe("Exclude deprecated test cases from results"),
       exclude_draft: z.boolean().default(false).describe("Exclude draft test cases from results"),
       exclude_deleted: z.boolean().default(true).describe("Exclude deleted test cases from results (default: true)"),
@@ -2474,12 +2909,14 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       field_match: z.enum(["exact", "contains", "regex", "exists"]).default("exact").describe("Match mode: 'exact' (case-insensitive equality), 'contains' (substring), 'regex' (pattern), 'exists' (field is present and non-null)"),
       max_page_size: z.number().int().positive().max(100).default(20).describe("Maximum number of results per page"),
       page_token: z.string().optional().describe("Token for pagination (from previous response next_page_token). On first call, omit this."),
-      get_all: z.boolean().default(false).describe("Get all matching test cases across all pages (uses page_token loop internally)"),
+      get_all: z.boolean().default(false).describe(
+        "Server-side full fetch. Agents: prefer count_only + page_token. With field_path, returns all matches (may truncate at 1MB)."
+      ),
       count_only: z.boolean().default(false).describe(
         "When true with get_all, returns only the total count without test case data. " +
         "Efficient for metrics collection -- avoids 1MB response limit on large projects."
       ),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI"),
       include_history: z.boolean().default(false).describe("When true, each test case includes a 'history' array of change log entries. Filtered to steps, preconditions, expected results, and lifecycle events (automation state changes, deprecation) by default."),
       history_filter: z.enum(['steps_only', 'events_only', 'all']).default('steps_only').describe("What to include in history. 'steps_only': step/precondition/expectedResult diffs only. 'events_only': lifecycle events only (automated, deprecated, etc.). 'all': everything. Only used when include_history=true."),
@@ -2618,7 +3055,9 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
             );
           }
 
-          const limited = processedCases.slice(0, max_page_size);
+          const limited = get_all
+            ? processedCases
+            : processedCases.slice(0, max_page_size);
 
           // Enrich with change history if requested
           if (include_history && limited.length > 0) {
@@ -2638,28 +3077,60 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           const formattedData = FormatProcessor.format(limited, format);
           const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
-          const MAX_RESPONSE_BYTES = 900_000;
           if (resultText.length > MAX_RESPONSE_BYTES) {
-            const avgItemSize = resultText.length / limited.length;
-            const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-            const truncated = limited.slice(0, Math.max(safeCount, 1));
-            const truncatedText = JSON.stringify(truncated, null, 2);
-            return { content: [{ type: "text" as const, text:
-              `Found ${matched.length} matching field filter (${allCases.length} total before filter), returning first ${truncated.length} ` +
-              `(response truncated to stay under MCP 1MB limit).\n` +
-              `Use count_only=true to get just the count.\n` +
-              `Field filter: ${fFilter!.fieldPath} ${fFilter!.matchMode} ${fFilter!.fieldValue || ''}\n` +
-              (filter ? `RQL filters: ${filter}\n` : '') + `\n${truncatedText}`
-            }] };
+            const { slice, bodyText, wasTruncated } = truncateBulkItems(
+              limited,
+              resultText.length,
+              format,
+              (s) => ({
+                project_key,
+                total_matched: matched.length,
+                total_scanned: allCases.length,
+                was_truncated: true,
+                field_filter: {
+                  fieldPath: fFilter!.fieldPath,
+                  matchMode: fFilter!.matchMode,
+                  fieldValue: fFilter!.fieldValue ?? null,
+                },
+                rql_filter: filter ?? null,
+                test_cases: s,
+              }),
+            );
+            return attachBulkMetrics(
+              {
+                content: [{
+                  type: "text" as const,
+                  text:
+                    `Found ${matched.length} matching field filter (${allCases.length} total before filter), returning first ${slice.length} ` +
+                    `(response truncated to stay under MCP 1MB limit).\n` +
+                    `Use count_only=true to get just the count.\n` +
+                    `Field filter: ${fFilter!.fieldPath} ${fFilter!.matchMode} ${fFilter!.fieldValue || ''}\n` +
+                    (filter ? `RQL filters: ${filter}\n` : '') + `\n${bodyText}`,
+                }],
+              },
+              slice.length,
+              wasTruncated,
+            );
           }
 
           const filterDesc = `Field filter: ${fFilter!.fieldPath} ${fFilter!.matchMode} ${fFilter!.fieldValue ?? '(any)'}`;
           const summary = `Found ${matched.length} test case(s) matching field filter (${allCases.length} total, ${pageCount} pages scanned)`;
-          const showingInfo = matched.length > limited.length ? `\nShowing first ${limited.length} of ${matched.length}. Set max_page_size higher to see more.` : '';
+          const showingInfo = !get_all && matched.length > limited.length
+            ? `\nShowing first ${limited.length} of ${matched.length}. Use get_all: true or raise max_page_size.`
+            : (get_all && matched.length > limited.length
+              ? `\nReturning ${limited.length} of ${matched.length} matches (response may be capped at 1MB). Use count_only for totals.`
+              : '');
 
-          return { content: [{ type: "text" as const,
-            text: `${summary}\n${filterDesc}${filter ? `\nRQL filters: ${filter}` : ''}${showingInfo}\n\n${resultText}`
-          }] };
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text: `${summary}\n${filterDesc}${filter ? `\nRQL filters: ${filter}` : ''}${showingInfo}\n\n${resultText}`,
+              }],
+            },
+            limited.length,
+            matched.length > limited.length,
+          );
         }
 
         if (get_all && count_only) {
@@ -2733,18 +3204,33 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           const formattedData = FormatProcessor.format(processedCases, format);
           const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
 
-          const MAX_RESPONSE_BYTES = 900_000;
           if (resultText.length > MAX_RESPONSE_BYTES) {
-            const avgItemSize = resultText.length / processedCases.length;
-            const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-            const truncated = processedCases.slice(0, Math.max(safeCount, 1));
-            const truncatedText = JSON.stringify(truncated, null, 2);
-            return { content: [{ type: "text" as const, text:
-              `Found ${processedCases.length} total matching filters, returning first ${truncated.length} ` +
-              `(response truncated to stay under MCP 1MB limit).\n` +
-              `Use count_only=true with get_all=true to get just the count without data.\n` +
-              `Applied filters: ${filter}\n\n${truncatedText}`
-            }] };
+            const { slice, bodyText, wasTruncated } = truncateBulkItems(
+              processedCases,
+              resultText.length,
+              format,
+              (s) => ({
+                project_key,
+                total_count: processedCases.length,
+                was_truncated: true,
+                filters_applied: filter,
+                test_cases: s,
+              }),
+            );
+            return attachBulkMetrics(
+              {
+                content: [{
+                  type: "text" as const,
+                  text:
+                    `Found ${processedCases.length} total matching filters, returning first ${slice.length} ` +
+                    `(response truncated to stay under MCP 1MB limit).\n` +
+                    `Use count_only=true with get_all=true to get just the count without data.\n` +
+                    `Applied filters: ${filter}\n\n${bodyText}`,
+                }],
+              },
+              slice.length,
+              wasTruncated,
+            );
           }
 
           let summary = `Found ${processedCases.length} test case(s) total matching the specified filters`;
@@ -2754,12 +3240,16 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           }
           const filterSummary = `Applied filters: ${filter}`;
 
-          return {
-            content: [{
-              type: "text" as const,
-              text: `${summary}\n${filterSummary}\n\n${resultText}`
-            }]
-          };
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text: `${summary}\n${filterSummary}\n\n${resultText}`,
+              }],
+            },
+            processedCases.length,
+            false,
+          );
         }
 
         // Single page
@@ -2873,7 +3363,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
           markdown += `\n## Usage Examples\n\n`;
           markdown += `### Filter by Priority ID:\n`;
           markdown += `\`\`\`\n`;
-          markdown += `get_test_case_by_filter(\n`;
+          markdown += `adv_get_test_case_by_filter(\n`;
           markdown += `  project_key: "${typeof args.project === 'string' ? args.project : 'android'}",\n`;
           markdown += `  priority_id: ${priorities[0]?.id || 15}\n`;
           markdown += `)\n`;
@@ -2922,8 +3412,8 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
   // Note: Experimental features have been removed as they relied on API endpoints
   // that are not available or working properly. Use the following alternatives:
   //
-  // Instead of get_test_suite_experimental -> use get_tcm_suite_by_id
-  // Instead of list_test_cases_by_suite_experimental -> use get_test_cases_advanced with suite_id
+  // Instead of get_test_suite_experimental -> use adv_get_tcm_suite_by_id
+  // Instead of list_test_cases_by_suite_experimental -> use adv_get_test_cases_advanced with suite_id
   // Instead of search_test_cases_experimental -> API endpoint not working
   //
   // This improves reliability and reduces maintenance overhead.
@@ -2952,8 +3442,16 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
     },
     async (args) => {
       try {
-        // Auto-detect project key if not provided
-        const resolvedArgs = FormatProcessor.resolveProjectKey(args);
+        const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+        const normalized = normalizeTestCaseInput(args.case_key, {
+          projectKeyHint: args.project_key,
+          configuredWebUrl: webBaseUrl,
+        });
+        const resolvedArgs = FormatProcessor.resolveProjectKey({
+          ...args,
+          project_key: normalized.projectKey || args.project_key,
+          case_key: normalized.lookupKey,
+        });
         const { project_key, case_key, implementation_context, analysis_scope, output_format, include_recommendations, include_suite_hierarchy, file_path, include_clickable_links } = resolvedArgs;
 
         debugLog("Analyzing test coverage", { project_key, case_key, analysis_scope, output_format, include_suite_hierarchy, include_clickable_links });
@@ -2962,7 +3460,9 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         const clickableLinkConfig = getClickableLinkConfig(include_clickable_links, ZEBRUNNER_URL);
 
         // Get the detailed test case
-        const testCase = await client.getTestCaseByKey(project_key, case_key, { includeSuiteHierarchy: include_suite_hierarchy });
+        const testCase = lookupUsesNumericId(normalized)
+          ? await client.getTestCaseById(project_key, parseInt(case_key, 10), { includeSuiteHierarchy: include_suite_hierarchy })
+          : await client.getTestCaseByKey(project_key, case_key, { includeSuiteHierarchy: include_suite_hierarchy });
 
         if (!testCase) {
           throw new Error(`Test case ${case_key} not found in project ${project_key}`);
@@ -3417,7 +3917,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         "When true, paginates through all pages and returns only the total count of suites without data. " +
         "Useful for metrics and dashboards. Bypasses MCP response size limits."
       ),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format")
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format")
     },
       annotations: {
         readOnlyHint: true,
@@ -3479,7 +3979,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         };
 
       } catch (error: any) {
-        debugLog("Error in get_tcm_test_suites_by_project", { error: error.message, args });
+        debugLog("Error in adv_get_tcm_test_suites_by_project", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -3501,7 +4001,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         "When true, returns only the total count of suites without data. " +
         "Paginates internally to count all suites, but skips hierarchy processing and formatting."
       ),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format")
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format")
     },
       annotations: {
         readOnlyHint: true,
@@ -3565,7 +4065,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         };
 
       } catch (error: any) {
-        debugLog("Error in get_all_tcm_test_case_suites_by_project", { error: error.message, args });
+        debugLog("Error in adv_get_all_tcm_test_case_suites_by_project", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -3582,7 +4082,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
       description: "🌳 Get root suites (suites with no parent) from project",
     inputSchema: {
       project_key: z.string().min(1).describe("Project key (e.g., 'android' or 'ANDROID')"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format")
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format")
     },
       annotations: {
         readOnlyHint: true,
@@ -3616,7 +4116,7 @@ Default format is 'json' which exposes all raw field values. Use 'json' when usi
         };
 
       } catch (error: any) {
-        debugLog("Error in get_root_suites", { error: error.message, args });
+        debugLog("Error in adv_get_root_suites", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -3640,7 +4140,7 @@ Supports two modes:
       suite_id: z.number().int().positive().describe("Suite ID to find"),
       mode: z.enum(['simple', 'full']).default('simple').describe("'simple' = fast direct API call (default). 'full' = hierarchy-enriched with root suite chain and clickable links."),
       only_root_suites: z.boolean().default(false).describe("(full mode only) Search only in root suites"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("(full mode only) Include clickable links to Zebrunner web UI")
     },
       annotations: {
@@ -3737,7 +4237,7 @@ Supports two modes:
         }
 
       } catch (error: any) {
-        debugLog("Error in get_tcm_suite_by_id", { error: error.message, args });
+        debugLog("Error in adv_get_tcm_suite_by_id", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -3748,7 +4248,7 @@ Supports two modes:
     }
   );
 
-  // ========== MUTATION TOOLS (Beta) ==========
+  // ========== MUTATION TOOLS ==========
 
   // Boolean that also accepts string "true"/"false" from MCP clients that
   // serialise booleans as strings (e.g. Zebrunner MCP Inspector, some XML transports).
@@ -3818,7 +4318,7 @@ Supports two modes:
   server.registerTool(
     "create_test_suite",
     {
-      description: `🔧 (Beta) Create a new Test Suite in a Zebrunner project.
+      description: `🔧 Create a new Test Suite in a Zebrunner project.
 Requires Engineer role or higher in the target project.
 Suites can be nested at any depth by providing parent_suite_id.
 Omit parent_suite_id to create a root-level suite.
@@ -3856,7 +4356,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         if (args.dry_run) {
           return {
             content: [{ type: "text" as const, text:
-              `DRY RUN — create_test_suite\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_create_test_suite\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }]
           };
         }
@@ -3869,7 +4369,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           const token = generateConfirmationToken(JSON.stringify(args));
           return {
             content: [{ type: "text" as const, text:
-              `📋 Preview — create_test_suite\nPOST ${url}\n\n` +
+              `📋 Preview — adv_create_test_suite\nPOST ${url}\n\n` +
               `Title: ${args.title}\n` +
               `Parent: ${parentLabel}\n` +
               `Description: ${args.description || "(none)"}\n\n` +
@@ -3883,7 +4383,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         // Confirm — execute mutation
         writeAuditLog({
           timestamp: new Date().toISOString(),
-          tool: "create_test_suite",
+          tool: "adv_create_test_suite",
           method: "POST",
           url,
           projectKey,
@@ -3912,7 +4412,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           : "";
         return {
           content: [{ type: "text" as const, text:
-            `❌ Error in create_test_suite: ${error.message}${hint}`
+            `❌ Error in adv_create_test_suite: ${error.message}${hint}`
           }]
         };
       }
@@ -3939,7 +4439,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "update_test_suite",
     {
-      description: `🔧 (Beta) Update an existing Test Suite by its numeric ID.
+      description: `🔧 Update an existing Test Suite by its numeric ID.
 Requires Engineer role or higher in the target project.
 ⚠️ IMPORTANT: This uses PUT (full replacement). You must always provide 'title' even if you only want to change another field.
 Setting parent_suite_id to null or omitting it will promote the suite to root level.
@@ -3979,7 +4479,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         if (args.dry_run) {
           return {
             content: [{ type: "text" as const, text:
-              `DRY RUN — update_test_suite\nPUT ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_update_test_suite\nPUT ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }]
           };
         }
@@ -4001,7 +4501,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           const token = generateConfirmationToken(JSON.stringify(args));
           return {
             content: [{ type: "text" as const, text:
-              `📋 Preview — update_test_suite\nPUT ${url}\n\n` +
+              `📋 Preview — adv_update_test_suite\nPUT ${url}\n\n` +
               beforeText +
               `Proposed values:\n` +
               `  Title: ${args.title}\n` +
@@ -4025,7 +4525,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
         writeAuditLog({
           timestamp: new Date().toISOString(),
-          tool: "update_test_suite",
+          tool: "adv_update_test_suite",
           method: "PUT",
           url,
           projectKey,
@@ -4056,7 +4556,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           : "";
         return {
           content: [{ type: "text" as const, text:
-            `❌ Error in update_test_suite: ${error.message}${hint}`
+            `❌ Error in adv_update_test_suite: ${error.message}${hint}`
           }]
         };
       }
@@ -4068,7 +4568,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     z.object({ name: z.string().min(1) }),
   ]);
 
-  // ========== manage_test_run (Beta) ==========
+  // ========== adv_manage_test_run ==========
 
   const TestRunConfigurationSchema = z.object({
     group: IdOrName.describe("Configuration group — provide { id } or { name }"),
@@ -4101,8 +4601,12 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       .describe("Test run description. Max 10,000 characters."),
     milestone: IdOrName.optional()
       .describe("Milestone — provide { id } or { name } of an existing milestone."),
-    environment: z.object({ key: z.string().min(1) }).optional()
-      .describe("Environment — provide { key } (e.g., 'pre-prod')."),
+    environment: z
+      .union([IdOrName, z.object({ key: z.string().min(1) })])
+      .optional()
+      .describe(
+        "Environment — Public API expects { name } (e.g. 'PRODUCTION') or { id }. Legacy { key } is accepted and sent as { name } with the same string; use exact names from GET /environments for the project.",
+      ),
     configurations: z.array(TestRunConfigurationSchema).max(100).optional()
       .describe("Configuration group/option pairs. WARNING on update: this list is ATOMIC — it REPLACES all existing configurations."),
     requirements: z.array(TestRunRequirementSchema).optional()
@@ -4113,7 +4617,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       .describe("Test suites whose cases should be added. Only for 'add_cases' action."),
     all_project_test_cases: z.boolean().optional()
       .describe("If true, add ALL project test cases to the run. Only for 'add_cases' action."),
-    skip_errors: BoolParam.describe("Tolerate non-fatal errors (e.g., unknown milestone). Default: true."),
+    skip_errors: BoolParam.describe(
+      "Tolerate non-fatal errors (e.g., unknown milestone or environment). Default: false (Zebrunner API default).",
+    ),
     create_missing_configurations: BoolParam.optional()
       .describe("Auto-create configuration groups/options that don't exist. API default: true."),
     dry_run: BoolParam.describe("If true, returns raw payload for debugging (skips validation)."),
@@ -4125,7 +4631,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "manage_test_run",
     {
-      description: `🏃 (Beta) Create, update, or add test cases to a Zebrunner Test Run.
+      description: `🏃 Create, update, or add test cases to a Zebrunner Test Run.
 Requires Engineer role or higher in the target project.
 
 ACTIONS:
@@ -4134,7 +4640,16 @@ ACTIONS:
              WARNING: 'configurations' is atomic — providing it REPLACES ALL existing configs.
   add_cases — Add test cases to an existing test run by keys, suite IDs, or all project cases.
 
-Use 'get_test_run_configuration_groups' and 'get_test_run_result_statuses' to discover valid configuration values.
+Use 'adv_get_test_run_environments', 'adv_get_test_run_configuration_groups', and 'adv_get_test_run_result_statuses' to discover valid values (or MCP resource zebrunner://projects/{project_key}/environments for the env catalog).
+Environment on create/update must use { name } or { id } per Public API (not environment.key). Legacy { key } is accepted and resolved against the project catalog when possible.
+
+EXAMPLE (create with environment + Build):
+  action: "create", title: "Release smoke", project_key: "IOS",
+  environment: { name: "RELEASE" },
+  configurations: [
+    { group: { name: "Build" }, option: { name: "26.19.0" } },
+    { group: { name: "Platform" }, option: { name: "iOS" } }
+  ]
 
 TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + confirmation_token. 2) After user approval, call with ONLY confirm: true and the confirmation_token. The full payload is stored server-side — do NOT re-send other fields.`,
       inputSchema: ManageTestRunSchema,
@@ -4161,6 +4676,37 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         if (args.skip_errors !== undefined) opts.skipErrors = !!args.skip_errors;
         if (args.create_missing_configurations !== undefined) opts.createMissingConfigurations = !!args.create_missing_configurations;
 
+        let environmentCatalogWarning: string | undefined;
+
+        const loadEnvironmentCatalog = async (): Promise<EnvironmentCatalogItem[]> => {
+          try {
+            const res = await client.listEnvironments({ projectKey });
+            return res.items;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            environmentCatalogWarning =
+              `  ⚠ Could not load GET /environments for ${projectKey}: ${msg}. Using passthrough name/id only.`;
+            return [];
+          }
+        };
+
+        const resolveEnvironmentForPayload = async (): Promise<ResolvedEnvironmentRef | null> => {
+          if (args.environment === undefined) return null;
+          const envInput = args.environment as EnvironmentRefInput;
+          const needsCatalog = environmentInputNeedsCatalog(envInput);
+          const catalog = needsCatalog ? await loadEnvironmentCatalog() : undefined;
+          return resolveEnvironmentForPublicApi(envInput, catalog);
+        };
+
+        const environmentPreviewLines = (resolved: ResolvedEnvironmentRef): string[] => {
+          const lines = environmentResolutionPreviewLines(resolved);
+          if (environmentCatalogWarning) lines.push(environmentCatalogWarning);
+          if (args.skip_errors !== true) {
+            lines.push("  ℹ Unknown environment names fail the API unless skip_errors is true.");
+          }
+          return lines;
+        };
+
         // ─── ACTION: CREATE ───
         if (args.action === "create") {
           if (!args.title) {
@@ -4169,7 +4715,8 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           const payload: Record<string, unknown> = { title: args.title };
           if (args.description !== undefined) payload.description = args.description;
           if (args.milestone !== undefined) payload.milestone = args.milestone;
-          if (args.environment !== undefined) payload.environment = args.environment;
+          const envResolved = await resolveEnvironmentForPayload();
+          if (envResolved) payload.environment = envResolved.ref;
           if (args.configurations !== undefined) payload.configurations = args.configurations;
           if (args.requirements !== undefined) payload.requirements = args.requirements;
 
@@ -4177,21 +4724,21 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           if (args.dry_run) {
             return { content: [{ type: "text" as const, text:
-              `DRY RUN — manage_test_run (create)\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_manage_test_run (create)\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }] };
           }
 
           if (!args.confirm) {
             const token = generateConfirmationToken(JSON.stringify(args));
             const lines = [
-              `📋 Preview — manage_test_run (create)`,
+              `📋 Preview — adv_manage_test_run (create)`,
               `POST ${url}\n`,
               `Fields to be set:`,
               `  title            → ${args.title}`,
             ];
             if (args.description !== undefined) lines.push(`  description      → ${args.description.slice(0, 80)}${args.description.length > 80 ? "..." : ""}`);
             if (args.milestone !== undefined) lines.push(`  milestone        → ${JSON.stringify(args.milestone)}`);
-            if (args.environment !== undefined) lines.push(`  environment      → ${JSON.stringify(args.environment)}`);
+            if (envResolved) lines.push(...environmentPreviewLines(envResolved));
             if (args.configurations !== undefined) lines.push(`  configurations   → ${args.configurations.length} config(s)`);
             if (args.requirements !== undefined) lines.push(`  requirements     → ${args.requirements.length} requirement(s)`);
             lines.push("");
@@ -4204,7 +4751,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           writeAuditLog({
             timestamp: new Date().toISOString(),
-            tool: "manage_test_run",
+            tool: "adv_manage_test_run",
             method: "POST",
             url,
             projectKey,
@@ -4231,7 +4778,8 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if (args.title !== undefined) payload.title = args.title;
           if (args.description !== undefined) payload.description = args.description;
           if (args.milestone !== undefined) payload.milestone = args.milestone;
-          if (args.environment !== undefined) payload.environment = args.environment;
+          const envResolvedUpdate = await resolveEnvironmentForPayload();
+          if (envResolvedUpdate) payload.environment = envResolvedUpdate.ref;
           if (args.configurations !== undefined) payload.configurations = args.configurations;
           if (args.requirements !== undefined) payload.requirements = args.requirements;
 
@@ -4243,20 +4791,20 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           if (args.dry_run) {
             return { content: [{ type: "text" as const, text:
-              `DRY RUN — manage_test_run (update)\nPATCH ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_manage_test_run (update)\nPATCH ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }] };
           }
 
           if (!args.confirm) {
             const lines = [
-              `📋 Preview — manage_test_run (update)`,
+              `📋 Preview — adv_manage_test_run (update)`,
               `PATCH ${url}\n`,
               `Fields to be updated:`,
             ];
             if (args.title !== undefined) lines.push(`  title            → ${args.title}`);
             if (args.description !== undefined) lines.push(`  description      → ${args.description.slice(0, 80)}${args.description.length > 80 ? "..." : ""}`);
             if (args.milestone !== undefined) lines.push(`  milestone        → ${JSON.stringify(args.milestone)}`);
-            if (args.environment !== undefined) lines.push(`  environment      → ${JSON.stringify(args.environment)}`);
+            if (envResolvedUpdate) lines.push(...environmentPreviewLines(envResolvedUpdate));
             if (args.configurations !== undefined) {
               lines.push(`  configurations   → ${args.configurations.length} config(s)`);
               lines.push(`  ⚠️ WARNING: configurations is ATOMIC — this will REPLACE ALL existing configurations!`);
@@ -4273,7 +4821,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           writeAuditLog({
             timestamp: new Date().toISOString(),
-            tool: "manage_test_run",
+            tool: "adv_manage_test_run",
             method: "PATCH",
             url,
             projectKey,
@@ -4317,13 +4865,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           if (args.dry_run) {
             return { content: [{ type: "text" as const, text:
-              `DRY RUN — manage_test_run (add_cases)\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_manage_test_run (add_cases)\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }] };
           }
 
           if (!args.confirm) {
             const lines = [
-              `📋 Preview — manage_test_run (add_cases)`,
+              `📋 Preview — adv_manage_test_run (add_cases)`,
               `POST ${url}\n`,
               `Test cases to add to run ${args.test_run_id}:`,
             ];
@@ -4346,7 +4894,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           writeAuditLog({
             timestamp: new Date().toISOString(),
-            tool: "manage_test_run",
+            tool: "adv_manage_test_run",
             method: "POST",
             url,
             projectKey,
@@ -4382,13 +4930,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           ? "\nHint: Pre-condition failed (e.g., test run is closed)."
           : "";
         return { content: [{ type: "text" as const, text:
-          `❌ Error in manage_test_run (${args.action}): ${error.message}${hint}`
+          `❌ Error in adv_manage_test_run (${args.action}): ${error.message}${hint}`
         }] };
       }
     }
   );
 
-  // ========== import_launch_results_to_test_run (Beta) ==========
+  // ========== adv_import_launch_results_to_test_run ==========
 
   const DEFAULT_STATUS_MAP: Record<string, string> = {
     PASSED: "Passed",
@@ -4425,7 +4973,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "import_launch_results_to_test_run",
     {
-      description: `📊 (Beta) Import automation launch results into a TCM Test Run.
+      description: `📊 Import automation launch results into a TCM Test Run.
 
 Bridges the Reporting API (launches/tests) to the Public API (test runs/test cases).
 Reads test results from a launch, maps test case keys and statuses, and imports them
@@ -4591,13 +5139,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
         if (args.dry_run) {
           return { content: [{ type: "text" as const, text:
-            `DRY RUN — import_launch_results_to_test_run\nPOST ${url}\n\nPayload (${importItems.length} items):\n${JSON.stringify(importPayload, null, 2)}`
+            `DRY RUN — adv_import_launch_results_to_test_run\nPOST ${url}\n\nPayload (${importItems.length} items):\n${JSON.stringify(importPayload, null, 2)}`
           }] };
         }
 
         if (!args.confirm) {
           const lines = [
-            `📋 Preview — import_launch_results_to_test_run`,
+            `📋 Preview — adv_import_launch_results_to_test_run`,
             `POST ${url}\n`,
             `Launch ${args.launch_id} → Test Run ${args.test_run_id} (project: ${projectKey})\n`,
             `Status mapping: ${Object.entries(statusMap).map(([k, v]) => `${k}→${v}`).join(", ")}\n`,
@@ -4632,7 +5180,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         // Confirm — execute import
         writeAuditLog({
           timestamp: new Date().toISOString(),
-          tool: "import_launch_results_to_test_run",
+          tool: "adv_import_launch_results_to_test_run",
           method: "POST",
           url,
           projectKey,
@@ -4664,8 +5212,511 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         return { content: [{ type: "text" as const, text: lines.join("\n") + steeringHint("import_launch_results", { id: args.test_run_id }) }] };
       } catch (error: any) {
         return { content: [{ type: "text" as const, text:
-          `❌ Error in import_launch_results_to_test_run: ${error.message}`
+          `❌ Error in adv_import_launch_results_to_test_run: ${error.message}`
         }] };
+      }
+    }
+  );
+
+  // ========== adv_rerun_launch_failures ==========
+
+  const RerunLaunchFailuresSchema = z.object({
+    project: z.union([z.enum(["web", "android", "ios", "api"]), z.string(), z.number()])
+      .describe("Project alias (web/android/ios/api), project key, or project ID"),
+    launch_id: z.number().int().positive().optional()
+      .describe("Single launch mode: Reporting API launch ID to rerun failures for. Omit for batch mode."),
+    milestone: z.string().optional()
+      .describe("Batch mode filter: milestone name (e.g., '25.39.0'). Passed to launches listing API."),
+    query: z.string().optional()
+      .describe("Batch mode filter: build number or launch name search query."),
+    max_launches: z.number().int().positive().max(50).default(10)
+      .describe("Batch mode safety cap — max eligible launches to rerun (default 10, max 50)."),
+    min_failed: z.number().int().min(0).default(1)
+      .describe("Minimum failed+aborted test count for a launch to qualify (default 1)."),
+    includeDetailedStatuses: z.boolean().default(false)
+      .describe("Include diagnostic source-aware launch buckets in the preview; never changes rerun eligibility"),
+    skip_errors: BoolParam.describe("When true (default), continue batch if one launch fails."),
+    dry_run: BoolParam.describe("If true, show resolved targets and API URLs without POST."),
+    confirm: BoolParam.describe("Must be true to execute. Without it, returns a preview for user approval."),
+    confirmation_token: z.string().optional()
+      .describe("Token returned by the preview step. Required when confirm is true."),
+  });
+
+  type RerunLaunchFailuresArgs = z.infer<typeof RerunLaunchFailuresSchema> & {
+    _resolvedTargets?: LaunchRerunTarget[];
+  };
+
+  async function discoverLaunchRerunTargets(
+    projectId: number,
+    args: RerunLaunchFailuresArgs,
+  ): Promise<{ targets: LaunchRerunTarget[]; skipped: { launchId: number; name: string; reason: string }[] }> {
+    const skipped: { launchId: number; name: string; reason: string }[] = [];
+    const minFailed = args.min_failed ?? 1;
+    const maxLaunches = args.max_launches ?? 10;
+
+    if (args.launch_id != null) {
+      const launch = await reportingClient.getLaunch(args.launch_id, projectId);
+      const reason = getLaunchRerunIneligibilityReason(launch, minFailed);
+      if (reason) {
+        skipped.push({ launchId: args.launch_id, name: launch.name, reason });
+        return { targets: [], skipped };
+      }
+      return {
+        targets: [{
+          ...toLaunchRerunTarget({ ...launch, id: launch.id, name: launch.name }),
+          ...(args.includeDetailedStatuses ? {
+            detailedStatuses: getLaunchDetailedStatusCounts(launch, `rerun candidate ${launch.id}`)
+          } : {}),
+        }],
+        skipped,
+      };
+    }
+
+    const targets: LaunchRerunTarget[] = [];
+    let page = 1;
+    const pageSize = 100;
+
+    while (targets.length < maxLaunches) {
+      const data = await reportingClient.getLaunches(projectId, {
+        page,
+        pageSize,
+        milestone: args.milestone,
+        query: args.query,
+      });
+
+      for (const launch of data.items) {
+        const reason = getLaunchRerunIneligibilityReason(launch, minFailed);
+        if (reason) {
+          skipped.push({ launchId: launch.id, name: launch.name, reason });
+          continue;
+        }
+        targets.push({
+          ...toLaunchRerunTarget(launch),
+          ...(args.includeDetailedStatuses ? {
+            detailedStatuses: getLaunchDetailedStatusCounts(launch, `rerun candidate ${launch.id}`)
+          } : {}),
+        });
+        if (targets.length >= maxLaunches) break;
+      }
+
+      if (page >= data._meta.totalPages || data.items.length === 0) break;
+      page++;
+    }
+
+    return { targets, skipped };
+  }
+
+  function formatRerunPermissionError(error: unknown): string | null {
+    const message = error instanceof Error ? error.message : String(error);
+    const statusCode = error instanceof ZebrunnerReportingAuthError ? error.statusCode : undefined;
+    if (statusCode === 403 || message.includes("403")) {
+      return "❌ Permission denied: your token needs IAM permission `reporting:test-runs:rerun` to rerun launch failures.";
+    }
+    return null;
+  }
+
+  server.registerTool(
+    "rerun_launch_failures",
+    {
+      description: `🔄 Rerun failed/aborted tests for one or more automation launches via the Reporting API.
+
+Single mode: provide launch_id. Batch mode: omit launch_id — scans launches (optional milestone/query filters),
+collects eligible launches with failures, capped by max_launches (default 10, max 50; see zebrunner-config.json relaunchFailures.maxLaunchesPerPlatform for prompt workflows).
+
+For full regression rerun with configured launch name exclusions, use MCP prompt /relaunch-regression-failures (relaunchFailures.excludeLaunchNamePatterns).
+
+Triggers real CI/automation reruns. Always preview first.
+
+TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + confirmation_token. 2) After user approval, call with ONLY confirm: true and the confirmation_token. Targets are stored server-side — do NOT re-send other fields.`,
+      inputSchema: RerunLaunchFailuresSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args: RerunLaunchFailuresArgs) => {
+      try {
+        if (args.confirm) {
+          const restored = validateAndRestoreArgs(args);
+          if ("error" in restored) return { content: [{ type: "text" as const, text: restored.error }] };
+        }
+
+        const { projectId } = await resolveProjectId(args.project);
+        const projectKey = await reportingClient.getProjectKey(projectId);
+        const baseUrl = reportingConfig.baseUrl.replace(/\/+$/, "");
+
+        const targets = args.confirm && args._resolvedTargets?.length
+          ? args._resolvedTargets
+          : (await discoverLaunchRerunTargets(projectId, args)).targets;
+
+        if (!args.confirm) {
+          const { targets: previewTargets, skipped } = await discoverLaunchRerunTargets(projectId, args);
+
+          if (previewTargets.length === 0) {
+            const lines = [
+              "📋 Preview — adv_rerun_launch_failures",
+              `Project: ${projectKey} (ID ${projectId})`,
+              "",
+              "❌ No eligible launches found for failure rerun.",
+            ];
+            if (skipped.length > 0) {
+              lines.push("", "Skipped launches:");
+              for (const s of skipped.slice(0, 20)) {
+                lines.push(`  • ${s.name} (ID ${s.launchId}): ${s.reason}`);
+              }
+              if (skipped.length > 20) lines.push(`  ... and ${skipped.length - 20} more`);
+            }
+            return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+          }
+
+          const modeLabel = args.launch_id != null ? "single launch" : `batch (max ${args.max_launches ?? 10})`;
+          const lines = [
+            "📋 Preview — adv_rerun_launch_failures",
+            `Project: ${projectKey} (ID ${projectId})`,
+            `Mode: ${modeLabel}`,
+            `Will rerun failures for ${previewTargets.length} launch(es):`,
+            "",
+            "| Launch ID | Name | Failed | Aborted | Status |",
+            "|-----------|------|--------|---------|--------|",
+          ];
+
+          for (const t of previewTargets) {
+            lines.push(`| ${t.launchId} | ${t.name.slice(0, 40)} | ${t.failed} | ${t.aborted} | ${t.status} |`);
+            lines.push(`  URL: ${baseUrl}/projects/${projectKey}/automation-launches/${t.launchId}`);
+            if (args.includeDetailedStatuses) {
+              lines.push(`  Detailed status diagnostics: ${JSON.stringify(t.detailedStatuses)}`);
+            }
+          }
+
+          if (!args.launch_id) {
+            lines.push("");
+            lines.push(`Showing first ${previewTargets.length} eligible launch(es) (max_launches=${args.max_launches ?? 10}).`);
+          }
+
+          if (skipped.length > 0) {
+            lines.push("", `Skipped ${skipped.length} ineligible launch(es) (first 10):`);
+            for (const s of skipped.slice(0, 10)) {
+              lines.push(`  • ${s.name} (ID ${s.launchId}): ${s.reason}`);
+            }
+          }
+
+          lines.push("");
+          lines.push("⚠️ This will trigger real automation reruns for failed/aborted tests.");
+
+          if (args.dry_run) {
+            lines.push("", "DRY RUN — API calls that would be made:");
+            for (const t of previewTargets) {
+              lines.push(`  POST /api/reporting/v1/launches/${t.launchId}:rerun?projectId=${projectId}&rerunFailures=true`);
+            }
+            return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+          }
+
+          const tokenPayload = { ...args, _resolvedTargets: previewTargets };
+          const token = generateConfirmationToken(JSON.stringify(tokenPayload));
+          lines.push(`confirmation_token: ${token}`);
+          lines.push(`⚠️ To proceed, call again with ONLY: { "confirm": true, "confirmation_token": "${token}" }`);
+          return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+        }
+
+        if (targets.length === 0) {
+          return { content: [{ type: "text" as const, text: "❌ No launch targets to rerun. Call without confirm first to get a preview." }] };
+        }
+
+        const results: { launchId: number; name: string; success: boolean; message: string; newLaunchId?: number }[] = [];
+
+        for (const target of targets) {
+          const url = `/api/reporting/v1/launches/${target.launchId}:rerun?projectId=${projectId}&rerunFailures=true`;
+          try {
+            writeAuditLog({
+              timestamp: new Date().toISOString(),
+              tool: "adv_rerun_launch_failures",
+              method: "POST",
+              url,
+              projectKey,
+              payload: { launchId: target.launchId, rerunFailures: true },
+            });
+
+            const response = await reportingClient.rerunLaunchFailures(target.launchId, projectId);
+            const newLaunchId = typeof response.id === "number" ? response.id : undefined;
+            const detail = newLaunchId != null
+              ? `new launch/attempt ID: ${newLaunchId}`
+              : JSON.stringify(response).slice(0, 200);
+            results.push({
+              launchId: target.launchId,
+              name: target.name,
+              success: true,
+              message: detail,
+              newLaunchId,
+            });
+          } catch (error: any) {
+            const permMsg = formatRerunPermissionError(error);
+            const message = permMsg ?? error.message ?? String(error);
+            results.push({
+              launchId: target.launchId,
+              name: target.name,
+              success: false,
+              message,
+            });
+            if (args.skip_errors === false) {
+              break;
+            }
+          }
+        }
+
+        const succeeded = results.filter((r) => r.success);
+        const failed = results.filter((r) => !r.success);
+
+        const lines = [
+          `✅ Rerun completed: ${succeeded.length} succeeded, ${failed.length} failed out of ${results.length} launch(es).`,
+          "",
+        ];
+
+        for (const r of results) {
+          const icon = r.success ? "✅" : "❌";
+          lines.push(`${icon} ${r.name} (ID ${r.launchId})`);
+          lines.push(`   ${baseUrl}/projects/${projectKey}/automation-launches/${r.launchId}`);
+          lines.push(`   ${r.message}`);
+          if (r.newLaunchId != null) {
+            lines.push(`   Rerun launch: ${baseUrl}/projects/${projectKey}/automation-launches/${r.newLaunchId}`);
+          }
+          lines.push("");
+        }
+
+        const firstLaunchId = succeeded[0]?.launchId ?? targets[0]?.launchId;
+        return {
+          content: [{
+            type: "text" as const,
+            text: lines.join("\n").trim() + steeringHint("rerun_launch_failures", { id: firstLaunchId ?? 0 }),
+          }],
+        };
+      } catch (error: any) {
+        const permMsg = formatRerunPermissionError(error);
+        return {
+          content: [{
+            type: "text" as const,
+            text: permMsg ?? `❌ Error in adv_rerun_launch_failures: ${error.message}`,
+          }],
+        };
+      }
+    }
+  );
+
+  // ========== adv_start_launch ==========
+
+  const StartLaunchSchema = z.object({
+    project: z.union([z.enum(["web", "android", "ios", "api"]), z.string(), z.number()])
+      .describe("Project alias (web/android/ios/api), project key, or project ID"),
+    launch_id: z.number().int().positive().optional()
+      .describe("Template launch ID (same as UI Build now). Use when known."),
+    template_query: z.string().optional()
+      .describe("Search past launches by name (e.g. 'Critical', 'Minimal-Acceptance'). Newest match used as template."),
+    launch_name: z.string().optional()
+      .describe("Alias for template_query — launch name substring search."),
+    suite_path: z.string().optional()
+      .describe("Match hidden CI suite param (e.g. 'PROJ/android/critical-flow'). Can combine with template_query."),
+    build: z.string().optional()
+      .describe("Build filter override. Use '.*' for latest build."),
+    locale: z.string().optional().describe("Locale override (e.g. 'en_US', 'de_DE'). When localeTestRunRules is enabled for the project, non-en_US may auto-merge NOT_TAGS exclusions."),
+    test_run_rules: z.string().optional()
+      .describe("Test run rules override (e.g. 'PRIORITY=>P0||P1;;'). NOT_TAGS exclusions for en_US-only suites apply per zebrunner-config.json localeTestRunRules."),
+    parameters: z.record(z.string(), z.union([z.string(), z.boolean()])).optional()
+      .describe("Additional job parameter overrides — keys must exist in job/parameters response."),
+    max_template_search: z.number().int().positive().max(50).default(20)
+      .describe("Max launches to scan when resolving template (default 20)."),
+    dry_run: BoolParam.describe("Show resolved template and merged payload without POST."),
+    confirm: BoolParam.describe("Must be true to execute. Without it, returns a preview for user approval."),
+    confirmation_token: z.string().optional()
+      .describe("Token returned by the preview step. Required when confirm is true."),
+  });
+
+  type StartLaunchArgs = z.infer<typeof StartLaunchSchema> & {
+    _resolvedTemplate?: ResolvedTemplateLaunch;
+    _mergedPayload?: Record<string, string | boolean>;
+  };
+
+  function formatStartLaunchPermissionError(error: unknown): string | null {
+    const message = error instanceof Error ? error.message : String(error);
+    const statusCode = error instanceof ZebrunnerReportingAuthError ? error.statusCode : undefined;
+    if (statusCode === 403 || message.includes("403")) {
+      return "❌ Permission denied: your token may lack IAM permission to trigger launch builds (reporting test-runs build/start).";
+    }
+    return null;
+  }
+
+  server.registerTool(
+    "start_launch",
+    {
+      description: `🚀 Start a new automation launch via Zebrunner "Build now" (Reporting API job/parameters + job:build).
+
+IMPORTANT: ${START_LAUNCH_JENKINS_ONLY_NOTE}
+
+${LOCALE_TEST_RUN_RULES_TOOL_NOTE}
+
+Resolves a template launch by launch_id, launch name query, and/or suite_path, fetches live job parameters,
+merges your overrides (build, locale, test_run_rules, or parameters map), and triggers CI.
+
+Use build: ".*" for latest build. Discover parameters first via adv_get_launch_details with includeJobParameters: true.
+
+TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + confirmation_token. 2) After user approval, call with ONLY confirm: true and the confirmation_token. Payload is stored server-side — do NOT re-send other fields.`,
+      inputSchema: StartLaunchSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args: StartLaunchArgs) => {
+      try {
+        if (args.confirm) {
+          const restored = validateAndRestoreArgs(args);
+          if ("error" in restored) return { content: [{ type: "text" as const, text: restored.error }] };
+        }
+
+        if (!args.launch_id && !args.template_query && !args.launch_name && !args.suite_path) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: "❌ Provide at least one of: launch_id, template_query / launch_name, or suite_path.",
+            }],
+          };
+        }
+
+        const { projectId } = await resolveProjectId(args.project);
+        const projectKey = await reportingClient.getProjectKey(projectId);
+        const baseUrl = reportingConfig.baseUrl.replace(/\/+$/, "");
+
+        if (!args.confirm) {
+          const template = await resolveTemplateLaunch(reportingClient, projectId, {
+            launchId: args.launch_id,
+            templateQuery: args.template_query ?? args.launch_name,
+            launchName: args.launch_name,
+            suitePath: args.suite_path,
+            maxTemplateSearch: args.max_template_search ?? 20,
+          });
+
+          const overrides = buildParameterOverrides(args);
+          let mergedPayload = mergeJobParameters(template.jobParameters.items, overrides);
+          const summary = extractJobSummary(template.jobParameters.items);
+          const effectiveLocale = String(mergedPayload.locale ?? summary.localeDefault ?? "");
+          const localeRuleLines: string[] = [];
+
+          const localeSettings = getConfig().localeTestRunRules;
+
+          if (
+            isNonEnUsLocale(effectiveLocale)
+            && isLocaleTestRunRulesProject(projectKey, localeSettings)
+          ) {
+            try {
+              const allSuites = await client.getAllTestSuites(projectKey);
+              const featureSuiteIds = findFeatureSuiteIdsByNames(
+                allSuites,
+                localeSettings.enUsOnlyFeatureSuites,
+                localeSettings.suiteNameMatch,
+              );
+              const currentRules = String(mergedPayload.test_run_rules ?? "");
+              const applied = applyEnUsOnlyExclusionsToTestRunRules(
+                effectiveLocale,
+                currentRules,
+                featureSuiteIds,
+                localeSettings,
+              );
+              localeRuleLines.push(...applied.warningLines);
+              if (applied.autoApplied) {
+                mergedPayload = { ...mergedPayload, test_run_rules: applied.effectiveRules };
+              }
+            } catch (localeErr: unknown) {
+              const msg = localeErr instanceof Error ? localeErr.message : String(localeErr);
+              localeRuleLines.push(
+                `⚠️ Could not auto-discover en_US-only feature suites: ${msg}`,
+                `   ${LOCALE_TEST_RUN_RULES_TOOL_NOTE}`,
+              );
+            }
+          }
+
+          const diffLines = formatParameterDiff(template.jobParameters.items, mergedPayload);
+
+          const lines = [
+            "📋 Preview — adv_start_launch",
+            `⚠️ ${START_LAUNCH_JENKINS_ONLY_NOTE}`,
+            `Project: ${projectKey} (ID ${projectId})`,
+            "",
+            `Template launch: ${template.launchName} (ID ${template.launchId})`,
+            `${baseUrl}/projects/${projectKey}/automation-launches/${template.launchId}`,
+            `Suite path: ${summary.suitePath ?? "(unknown)"}`,
+            "",
+            ...(localeRuleLines.length > 0 ? [...localeRuleLines, ""] : []),
+            "Key parameter overrides:",
+            ...diffLines,
+            "",
+            `Total parameters in POST body: ${Object.keys(mergedPayload).length} (includes hidden params with defaults).`,
+            "",
+            "⚠️ This will trigger a real CI/automation build.",
+          ];
+
+          if (args.dry_run) {
+            lines.push("", "DRY RUN — POST payload:", JSON.stringify(mergedPayload, null, 2));
+            lines.push("", `POST /api/reporting/v1/launches/${template.launchId}/job:build?projectId=${projectId}`);
+            return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+          }
+
+          const tokenPayload = { ...args, _resolvedTemplate: template, _mergedPayload: mergedPayload };
+          const token = generateConfirmationToken(JSON.stringify(tokenPayload));
+          lines.push(`confirmation_token: ${token}`);
+          lines.push(`⚠️ To proceed, call again with ONLY: { "confirm": true, "confirmation_token": "${token}" }`);
+          return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+        }
+
+        const template = args._resolvedTemplate;
+        const mergedPayload = args._mergedPayload;
+        if (!template || !mergedPayload) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: "❌ Missing stored build payload. Call without confirm first to get a preview.",
+            }],
+          };
+        }
+
+        const url = `/api/reporting/v1/launches/${template.launchId}/job:build?projectId=${projectId}`;
+        writeAuditLog({
+          timestamp: new Date().toISOString(),
+          tool: "adv_start_launch",
+          method: "POST",
+          url,
+          projectKey,
+          payload: { templateLaunchId: template.launchId, parameterCount: Object.keys(mergedPayload).length },
+        });
+
+        const response = await reportingClient.startLaunchBuild(template.launchId, projectId, mergedPayload);
+        const newLaunchId = typeof response.id === "number" ? response.id : undefined;
+
+        const lines = [
+          `✅ Build triggered from template launch ${template.launchName} (ID ${template.launchId}).`,
+        ];
+        if (newLaunchId != null) {
+          lines.push(`New launch ID: ${newLaunchId}`);
+          lines.push(`${baseUrl}/projects/${projectKey}/automation-launches/${newLaunchId}`);
+        } else {
+          lines.push(`Response: ${JSON.stringify(response).slice(0, 300)}`);
+        }
+
+        return {
+          content: [{
+            type: "text" as const,
+            text: lines.join("\n") + steeringHint("start_launch", { id: newLaunchId ?? template.launchId }),
+          }],
+        };
+      } catch (error: any) {
+        const permMsg = formatStartLaunchPermissionError(error);
+        return {
+          content: [{
+            type: "text" as const,
+            text: permMsg ?? `❌ Error in adv_start_launch: ${error.message}`,
+          }],
+        };
       }
     }
   );
@@ -4704,7 +5755,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       .describe("Priority reference. Pass { id: N } or { name: '...' }. Validated against project priorities."),
     automation_state: IdOrName.optional()
       .describe("Automation state reference. Pass { id: N } or { name: '...' }. Validated against project automation states."),
-    draft: z.boolean().optional().describe("Ignored — always forced to true for safety. Use update_test_case to publish."),
+    draft: z.boolean().optional().describe("Ignored — always forced to true for safety. Use adv_update_test_case to publish."),
     deprecated: z.boolean().optional().describe("Mark test case as deprecated. Defaults to false."),
     pre_conditions: z.string().max(2000).optional().describe("Pre-conditions (setup instructions). Supports markdown."),
     post_conditions: z.string().max(2000).optional().describe("Post-conditions (cleanup instructions). Supports markdown."),
@@ -4726,13 +5777,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "create_test_case",
     {
-      description: `🔧 (Beta) Create a new Test Case in a Zebrunner project.
+      description: `🔧 Create a new Test Case in a Zebrunner project.
 Requires Engineer role or higher in the target project.
-Available automation states and priorities can be discovered via list_automation_states and list_priorities tools.
-Custom field keys must be systemName values (not display names) from list_custom_fields.
+Available automation states and priorities can be discovered via adv_get_automation_states and adv_get_automation_priorities tools (the project's project_fields_layout resource also exposes them).
+Custom field keys must use systemName values (not display names) — discover them via the zebrunner://projects/{project_key}/fields resource or via the official Zebrunner MCP list_custom_fields tool when dual-MCP.
 Attachments accept either { fileUuid } for pre-uploaded files or { file_path } for local files (uploaded automatically).
 Optionally, pass source_case_key to pre-populate fields from an existing test case (explicit args override source values). When copying, the source test case URL is automatically prepended to the description for traceability.
-SAFETY: All created test cases are forced to draft=true regardless of the provided value. Review it and update manually or use update_test_case to publish when ready.
+SAFETY: All created test cases are forced to draft=true regardless of the provided value. Review it and update manually or use adv_update_test_case to publish when ready.
 Use dry_run: true to preview the raw payload without any validation.
 Pass review: true to run a quality review against project rules after creation.
 TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + confirmation_token. 2) After user approval, call with ONLY confirm: true and the confirmation_token (optionally review: true). The full payload is stored server-side — do NOT re-send other fields.`,
@@ -4753,7 +5804,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if ("error" in restored) return { content: [{ type: "text" as const, text: restored.error }] };
         }
 
-        debugLog("create_test_case: handler entered", { confirm: args.confirm, dry_run: args.dry_run, review: args.review });
+        debugLog("adv_create_test_case: handler entered", { confirm: args.confirm, dry_run: args.dry_run, review: args.review });
         if (!args.project_key && !args.project_id) {
           return { content: [{ type: "text" as const, text: "❌ Either project_key or project_id must be provided" }] };
         }
@@ -4768,14 +5819,29 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         let fileTransferReport = "";
 
         if (args.source_case_key) {
-          const keyMatch = args.source_case_key.match(/^([A-Za-z][A-Za-z0-9_]*)-(\d+)$/);
-          if (!keyMatch) {
-            return { content: [{ type: "text" as const, text: "❌ source_case_key must be in format 'PROJECT-123'" }] };
+          const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+          const sourceNormalized = normalizeTestCaseInput(args.source_case_key, {
+            projectKeyHint: projectKey,
+            configuredWebUrl: webBaseUrl,
+          });
+          if (sourceNormalized.source === "passthrough" && !sourceNormalized.caseKey) {
+            return { content: [{ type: "text" as const, text: "❌ source_case_key must be a test case key, numeric ID, or Zebrunner URL" }] };
           }
-          sourceProjectKey = keyMatch[1];
+          sourceProjectKey = sourceNormalized.projectKey || projectKey;
+          if (!sourceProjectKey) {
+            return { content: [{ type: "text" as const, text: "❌ project_key is required when source_case_key is a numeric ID or URL without embedded project" }] };
+          }
 
-          const sourceResp = await mutationClient.getTestCaseByKey(sourceProjectKey, args.source_case_key);
-          sourceData = sourceResp.data ?? {};
+          if (lookupUsesNumericId(sourceNormalized)) {
+            const sourceResp = await mutationClient.getTestCaseById(
+              sourceProjectKey,
+              parseInt(sourceNormalized.lookupKey, 10),
+            );
+            sourceData = sourceResp.data ?? {};
+          } else {
+            const sourceResp = await mutationClient.getTestCaseByKey(sourceProjectKey, sourceNormalized.lookupKey);
+            sourceData = sourceResp.data ?? {};
+          }
         }
 
         // Merge source fields with explicit args (explicit args win)
@@ -4804,9 +5870,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         if (args.source_case_key && sourceData) {
           const baseWebUrl = ZEBRUNNER_URL.replace("/api/public/v1", "");
           const sourceId = sourceData.id;
+          const sourceKeyLabel = (sourceData.key as string | undefined) ?? args.source_case_key;
           const sourceLink = sourceId
-            ? `[${args.source_case_key}](${baseWebUrl}/projects/${sourceProjectKey}/test-cases?caseId=${sourceId})`
-            : args.source_case_key;
+            ? `[${sourceKeyLabel}](${buildTestCaseWebUrl(baseWebUrl, sourceProjectKey!, { id: sourceId as number, key: sourceKeyLabel })})`
+            : sourceKeyLabel;
           const sourceHeader = `**Source:** ${sourceLink}`;
           eff.description = eff.description ? `${sourceHeader}\n\n${eff.description}` : sourceHeader;
         }
@@ -4864,13 +5931,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
 
         const url = `/test-cases?projectKey=${encodeURIComponent(projectKey)}`;
-        debugLog("create_test_case: payload built", { elapsed: `${Date.now() - handlerStart}ms`, stepsCount: (eff.steps as unknown[] | undefined)?.length ?? 0 });
+        debugLog("adv_create_test_case: payload built", { elapsed: `${Date.now() - handlerStart}ms`, stepsCount: (eff.steps as unknown[] | undefined)?.length ?? 0 });
 
         // Branch A: dry_run
         if (args.dry_run) {
           return {
             content: [{ type: "text" as const, text:
-              `DRY RUN — create_test_case\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
+              `DRY RUN — adv_create_test_case\nPOST ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
             }]
           };
         }
@@ -4884,7 +5951,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if (eff.description !== undefined) fieldsToSet.push(`  description      → ${JSON.stringify(eff.description).slice(0, 80)}...`);
           if (eff.priority !== undefined) fieldsToSet.push(`  priority         → ${JSON.stringify(eff.priority)}`);
           if (eff.automation_state !== undefined) fieldsToSet.push(`  automation_state → ${JSON.stringify(eff.automation_state)}`);
-          fieldsToSet.push(`  draft            → true (forced for safety — use update_test_case to publish)`);
+          fieldsToSet.push(`  draft            → true (forced for safety — use adv_update_test_case to publish)`);
           if (eff.deprecated !== undefined) fieldsToSet.push(`  deprecated       → ${eff.deprecated}`);
           if (eff.pre_conditions !== undefined) fieldsToSet.push(`  pre_conditions   → ${JSON.stringify(eff.pre_conditions).slice(0, 80)}...`);
           if (eff.post_conditions !== undefined) fieldsToSet.push(`  post_conditions  → ${JSON.stringify(eff.post_conditions).slice(0, 80)}...`);
@@ -4915,7 +5982,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if (eff.custom_field === undefined) nullDefaults.push(`  custom_field     → (none)`);
           if (eff.attachments === undefined) nullDefaults.push(`  attachments      → []`);
 
-          let previewText = `📋 Preview — create_test_case\nPOST ${url}\n`;
+          let previewText = `📋 Preview — adv_create_test_case\nPOST ${url}\n`;
           if (args.source_case_key) {
             previewText += `\nSource: ${args.source_case_key}${isCrossProject ? ` (cross-project → ${projectKey})` : ""}\n`;
           }
@@ -4943,7 +6010,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
 
         // Confirm — execute
-        debugLog("create_test_case: entering confirm branch", { elapsed: `${Date.now() - handlerStart}ms` });
+        debugLog("adv_create_test_case: entering confirm branch", { elapsed: `${Date.now() - handlerStart}ms` });
         const t0 = Date.now();
         const uploadReportLines: string[] = [];
         const uploadWarnings: string[] = [];
@@ -4975,11 +6042,11 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           uploadWarnings.push(`⚠️ File upload processing failed: ${msg}. Proceeding without file attachments.`);
           delete payload.attachments;
         }
-        debugLog("create_test_case: file uploads done", { elapsed: `${Date.now() - t0}ms` });
+        debugLog("adv_create_test_case: file uploads done", { elapsed: `${Date.now() - t0}ms` });
 
         writeAuditLog({
           timestamp: new Date().toISOString(),
-          tool: "create_test_case",
+          tool: "adv_create_test_case",
           method: "POST",
           url,
           projectKey,
@@ -4988,7 +6055,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         });
 
         const body = await mutationClient.createTestCase(projectKey, payload);
-        debugLog("create_test_case: API call done", { elapsed: `${Date.now() - t0}ms`, totalElapsed: `${Date.now() - handlerStart}ms` });
+        debugLog("adv_create_test_case: API call done", { elapsed: `${Date.now() - t0}ms`, totalElapsed: `${Date.now() - handlerStart}ms` });
         const tc = body.data;
 
         let resultText =
@@ -5010,7 +6077,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         // Optional quality review
         if (args.review && REVIEW_FILES_AVAILABLE && tc.key) {
           try {
-            debugLog("create_test_case: running quality review", { key: tc.key });
+            debugLog("adv_create_test_case: running quality review", { key: tc.key });
             const { ZebrunnerToolHandlers } = await import("./handlers/tools.js");
             const { ZebrunnerApiClient } = await import("./api/client.js");
             const basicClient = new ZebrunnerApiClient(config);
@@ -5024,7 +6091,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
               format: "markdown",
               improveIfPossible: false,
             }, fieldsLayout);
-            debugLog("create_test_case: review done", { elapsed: `${Date.now() - t0}ms` });
+            debugLog("adv_create_test_case: review done", { elapsed: `${Date.now() - t0}ms` });
             const reviewText = reviewResult?.content?.[0]?.text;
             if (reviewText) {
               resultText += `\n\n📝 Quality Review\n${"─".repeat(40)}\n${reviewText}`;
@@ -5048,7 +6115,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         const enriched = await enrichMutationError(error, args.project_key || String(args.project_id), mutationClient);
         return {
           content: [{ type: "text" as const, text:
-            `❌ Error in create_test_case: ${enriched}`
+            `❌ Error in adv_create_test_case: ${enriched}`
           }]
         };
       }
@@ -5093,12 +6160,12 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "update_test_case",
     {
-      description: `🔧 (Beta) Partially update an existing Test Case by its numeric ID or string key.
+      description: `🔧 Partially update an existing Test Case by its numeric ID or string key.
 Requires Engineer role or higher in the target project.
 Auto-detects the endpoint: numeric identifier → /test-cases/{id}, string identifier → /test-cases/key:{key}.
 Both use PATCH — only provided fields are updated.
 Attachments accept either { fileUuid } for pre-uploaded files or { file_path } for local files (uploaded automatically).
-⚠️ IMPORTANT: 'steps' and 'requirements' are atomic — providing a non-null list replaces ALL existing items. To add a single step, first retrieve the current steps via get_test_case_by_key and include all of them in the update.
+⚠️ IMPORTANT: 'steps' and 'requirements' are atomic — providing a non-null list replaces ALL existing items. To add a single step, first retrieve the current steps via adv_get_test_case_by_key and include all of them in the update.
 TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + confirmation_token. 2) After user approval, call with ONLY confirm: true and the confirmation_token (optionally review: true). The full payload is stored server-side — do NOT re-send other fields.`,
       inputSchema: UpdateTestCaseSchema,
       annotations: {
@@ -5117,7 +6184,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if ("error" in restored) return { content: [{ type: "text" as const, text: restored.error }] };
         }
 
-        debugLog("update_test_case: handler entered", { confirm: args.confirm, dry_run: args.dry_run, review: args.review });
+        debugLog("adv_update_test_case: handler entered", { confirm: args.confirm, dry_run: args.dry_run, review: args.review });
         if (!args.project_key && !args.project_id) {
           return { content: [{ type: "text" as const, text: "❌ Either project_key or project_id must be provided" }] };
         }
@@ -5125,7 +6192,20 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           return { content: [{ type: "text" as const, text: "❌ identifier is required (numeric ID or string key)" }] };
         }
         const projectKey = args.project_key || String(args.project_id);
-        const isKeyIdentifier = typeof args.identifier === "string";
+        let identifier: number | string = args.identifier;
+        let identifierHostWarning: string | undefined;
+        if (typeof identifier === "string") {
+          const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+          const normalized = normalizeTestCaseInput(identifier, {
+            projectKeyHint: projectKey,
+            configuredWebUrl: webBaseUrl,
+          });
+          identifierHostWarning = normalized.hostMismatchWarning;
+          identifier = lookupUsesNumericId(normalized)
+            ? parseInt(normalized.lookupKey, 10)
+            : normalized.lookupKey;
+        }
+        const isKeyIdentifier = typeof identifier === "string";
 
         // Build payload (only include explicitly provided fields)
         const payload: Record<string, unknown> = {};
@@ -5148,17 +6228,18 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
 
         const resourcePath = isKeyIdentifier
-          ? `/test-cases/key:${args.identifier}`
-          : `/test-cases/${args.identifier}`;
+          ? `/test-cases/key:${identifier}`
+          : `/test-cases/${identifier}`;
         const url = `${resourcePath}?projectKey=${encodeURIComponent(projectKey)}`;
         const identifierType = isKeyIdentifier ? "key" : "ID";
 
         // Branch A: dry_run
         if (args.dry_run) {
           return {
-            content: [{ type: "text" as const, text:
-              `DRY RUN — update_test_case (by ${identifierType})\nPATCH ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`
-            }]
+            content: [{ type: "text" as const, text: prependHostWarning(
+              `DRY RUN — adv_update_test_case (by ${identifierType})\nPATCH ${url}\n\nPayload:\n${JSON.stringify(payload, null, 2)}`,
+              identifierHostWarning,
+            ) }],
           };
         }
 
@@ -5166,8 +6247,8 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         let beforeData: Record<string, unknown> = {};
         try {
           const before = isKeyIdentifier
-            ? await mutationClient.getTestCaseByKey(projectKey, args.identifier as string)
-            : await mutationClient.getTestCaseById(projectKey, args.identifier as number);
+            ? await mutationClient.getTestCaseByKey(projectKey, identifier as string)
+            : await mutationClient.getTestCaseById(projectKey, identifier as number);
           beforeData = before.data ?? {};
         } catch {
           // Non-fatal
@@ -5196,19 +6277,20 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
 
           const token = generateConfirmationToken(JSON.stringify(args));
           return {
-            content: [{ type: "text" as const, text:
-              `📋 Preview — update_test_case (by ${identifierType})\nPATCH ${url}\n\n` +
+            content: [{ type: "text" as const, text: prependHostWarning(
+              `📋 Preview — adv_update_test_case (by ${identifierType})\nPATCH ${url}\n\n` +
               `Current record:\n${JSON.stringify(beforeData, null, 2)}\n\n` +
               `Proposed changes:\n${JSON.stringify(payload, null, 2)}\n` +
               stepsWarning + reqsWarning + filePathSection + `\n` +
               `confirmation_token: ${token}\n` +
-              `⚠️ To proceed, call again with ONLY: { "confirm": true, "confirmation_token": "${token}" }`
-            }]
+              `⚠️ To proceed, call again with ONLY: { "confirm": true, "confirmation_token": "${token}" }`,
+              identifierHostWarning,
+            ) }],
           };
         }
 
         // Confirm — execute
-        debugLog("update_test_case: entering confirm branch", { elapsed: `${Date.now() - handlerStart}ms` });
+        debugLog("adv_update_test_case: entering confirm branch", { elapsed: `${Date.now() - handlerStart}ms` });
         const t0 = Date.now();
         const uploadReportLines: string[] = [];
         const uploadWarnings: string[] = [];
@@ -5240,11 +6322,11 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           uploadWarnings.push(`⚠️ File upload processing failed: ${msg}. Proceeding without file attachments.`);
           delete payload.attachments;
         }
-        debugLog("update_test_case: file uploads done", { elapsed: `${Date.now() - t0}ms` });
+        debugLog("adv_update_test_case: file uploads done", { elapsed: `${Date.now() - t0}ms` });
 
         writeAuditLog({
           timestamp: new Date().toISOString(),
-          tool: "update_test_case",
+          tool: "adv_update_test_case",
           method: "PATCH",
           url,
           projectKey,
@@ -5252,9 +6334,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         });
 
         const body = isKeyIdentifier
-          ? await mutationClient.updateTestCaseByKey(projectKey, args.identifier as string, payload)
-          : await mutationClient.updateTestCaseById(projectKey, args.identifier as number, payload);
-        debugLog("update_test_case: API call done", { elapsed: `${Date.now() - t0}ms`, totalElapsed: `${Date.now() - handlerStart}ms` });
+          ? await mutationClient.updateTestCaseByKey(projectKey, identifier as string, payload)
+          : await mutationClient.updateTestCaseById(projectKey, identifier as number, payload);
+        debugLog("adv_update_test_case: API call done", { elapsed: `${Date.now() - t0}ms`, totalElapsed: `${Date.now() - handlerStart}ms` });
 
         const afterData = body.data ?? {};
         const diffs = computeDiff(beforeData, afterData);
@@ -5271,7 +6353,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         const caseKey = afterData.key as string | undefined;
         if (args.review && REVIEW_FILES_AVAILABLE && caseKey) {
           try {
-            debugLog("update_test_case: running quality review", { key: caseKey });
+            debugLog("adv_update_test_case: running quality review", { key: caseKey });
             const { ZebrunnerToolHandlers } = await import("./handlers/tools.js");
             const { ZebrunnerApiClient } = await import("./api/client.js");
             const basicClient = new ZebrunnerApiClient(config);
@@ -5285,7 +6367,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
               format: "markdown",
               improveIfPossible: false,
             }, fieldsLayout);
-            debugLog("update_test_case: review done", { elapsed: `${Date.now() - t0}ms` });
+            debugLog("adv_update_test_case: review done", { elapsed: `${Date.now() - t0}ms` });
             const reviewText = reviewResult?.content?.[0]?.text;
             if (reviewText) {
               resultText += `\n\n📝 Quality Review\n${"─".repeat(40)}\n${reviewText}`;
@@ -5303,7 +6385,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
 
         return {
-          content: [{ type: "text" as const, text: resultText }]
+          content: [{ type: "text" as const, text: prependHostWarning(resultText, identifierHostWarning) }],
         };
       } catch (error: any) {
         const hint = error.statusCode === 404
@@ -5314,7 +6396,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         const enriched = await enrichMutationError(error, args.project_key || String(args.project_id), mutationClient);
         return {
           content: [{ type: "text" as const, text:
-            `❌ Error in update_test_case: ${enriched}${hint}`
+            `❌ Error in adv_update_test_case: ${enriched}${hint}`
           }]
         };
       }
@@ -5329,12 +6411,15 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       description: "📋 Get ALL TCM test cases by project using comprehensive pagination",
     inputSchema: {
       project_key: z.string().min(1).describe("Project key (e.g., 'android' or 'ANDROID')"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default(defaultDataFormat()).describe("Output format"),
       include_clickable_links: z.boolean().default(false).describe("Include clickable links to Zebrunner web UI"),
       exclude_deprecated: z.boolean().default(false).describe("Exclude deprecated test cases from results"),
       exclude_draft: z.boolean().default(false).describe("Exclude draft test cases from results"),
       exclude_deleted: z.boolean().default(true).describe("Exclude deleted test cases from results (default: true)"),
-      max_results: z.number().int().positive().max(10000).default(5000).describe("Maximum number of results (configurable limit for performance)"),
+      max_results: z.number().int().positive().max(10000).default(defaultMaxResults(5000)).describe("Maximum number of results (configurable limit for performance)"),
+      detail: z.enum(['summary', 'full']).default(defaultDetailLevel()).describe("summary trims each case; full returns every field. Use count_only for metrics only."),
+      fields: z.array(z.string()).optional().describe("Optional explicit field allow-list per test case (overrides detail)."),
+      include_root_suite: z.boolean().default(false).describe("Enrich each case with rootSuiteId (suite hierarchy lookup)."),
       count_only: z.boolean().default(false).describe(
         "When true, returns only the total count without test case data. " +
         "Efficient for metrics collection -- avoids 1MB response limit on large projects."
@@ -5352,9 +6437,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        const { project_key, format, include_clickable_links, exclude_deprecated, exclude_draft, exclude_deleted, max_results, count_only, include_history, history_filter, history_limit } = args;
+        const { project_key, format, include_clickable_links, exclude_deprecated, exclude_draft, exclude_deleted, max_results, detail, fields, include_root_suite, count_only, include_history, history_filter, history_limit } = args;
 
-        debugLog("Getting all TCM test cases", { project_key, include_clickable_links, max_results, count_only });
+        debugLog("Getting all TCM test cases", { project_key, include_clickable_links, max_results, count_only, include_root_suite });
 
         // Build RQL filter for status exclusions
         // Note: `deleted` is NOT supported in RQL — must be filtered client-side
@@ -5374,7 +6459,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
             const result = await client.getTestCases(project_key, {
               size: MAX_PAGE_SIZE,
               pageToken,
-              ...(rqlFilter && !pageToken ? { filter: rqlFilter } : {})
+              ...(rqlFilter ? { filter: rqlFilter } : {})
             });
             totalCount += applyDeletedFilter(result.items || []).length;
             pageCount++;
@@ -5396,6 +6481,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         let allTestCases: ZebrunnerTestCase[] = [];
         let pageToken: string | undefined = undefined;
         let pageCount = 0;
+        let fetchStoppedReason: string | undefined;
         let wasTruncated = false;
         let hasMorePages = false;
         const maxPages = 100; // Safety limit
@@ -5404,7 +6490,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           const result = await client.getTestCases(project_key, {
             size: MAX_PAGE_SIZE,
             pageToken: pageToken,
-            ...(rqlFilter && !pageToken ? { filter: rqlFilter } : {})
+            ...(rqlFilter ? { filter: rqlFilter } : {})
           });
 
           allTestCases.push(...result.items);
@@ -5416,6 +6502,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
             allTestCases = allTestCases.slice(0, max_results);
             wasTruncated = true;
             hasMorePages = !!pageToken;
+            fetchStoppedReason = 'max_results_cap';
             debugLog(`Limiting results to ${max_results} test cases for performance`);
             break;
           }
@@ -5432,16 +6519,34 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         if (!wasTruncated && pageCount >= maxPages && pageToken) {
           wasTruncated = true;
           hasMorePages = true;
+          fetchStoppedReason = 'max_pages';
         }
+
+        const fetchedCount = allTestCases.length;
 
         allTestCases = applyDeletedFilter(allTestCases) as ZebrunnerTestCase[];
 
         console.error(`Found ${allTestCases.length} testcases.`);
 
         // Add clickable links to test cases if enabled
-        const enhancedTestCases = allTestCases.map((tc: any) =>
+        let casesForOutput = allTestCases.map((tc: any) =>
           addTestCaseWebUrl(tc, project_key, clickableLinkConfig.baseWebUrl, clickableLinkConfig)
         );
+
+        if (include_root_suite && casesForOutput.length > 0) {
+          const allSuites = await client.getAllTestSuites(project_key);
+          const processedSuites = HierarchyProcessor.setRootParentsToSuites(allSuites);
+          casesForOutput = casesForOutput.map((testCase: any) => {
+            const foundSuiteId = testCase.testSuite?.id;
+            if (foundSuiteId) {
+              const rootId = HierarchyProcessor.getRootIdBySuiteId(processedSuites, foundSuiteId);
+              return { ...testCase, rootSuiteId: rootId };
+            }
+            return testCase;
+          });
+        }
+
+        const enhancedTestCases = casesForOutput;
 
         // Enrich with change history if requested
         if (include_history && enhancedTestCases.length > 0) {
@@ -5458,18 +6563,33 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           }
         }
 
+        const rootSummaryFields = ['id', 'key', 'title', 'priority', 'automationState', 'deprecated', 'webUrl', 'rootSuiteId'];
+        const { effectiveFields, warnings: fieldWarnings } = mergeTestCaseProjectionFields(
+          fields ?? (include_root_suite && detail === 'summary' ? [...rootSummaryFields] : undefined),
+          detail,
+          { includeHistory: include_history, includeRootSuite: include_root_suite },
+        );
+        const projectedCases = projectTestCases(enhancedTestCases, detail, effectiveFields);
+
         const resultPayload: any = {
           project_key,
+          fetched_count: fetchedCount,
+          returned_count: projectedCases.length,
           total_fetched: allTestCases.length,
           was_truncated: wasTruncated,
           has_more_pages: hasMorePages,
+          ...(fetchStoppedReason ? { truncation_reason: fetchStoppedReason } : {}),
           filters_applied: {
             exclude_deprecated,
             exclude_draft,
             exclude_deleted
           },
-          test_cases: enhancedTestCases
+          test_cases: projectedCases
         };
+
+        if (fieldWarnings.length > 0) {
+          resultPayload.field_projection_warnings = fieldWarnings;
+        }
 
         if (include_history) {
           const warning = getHistoryBulkWarning(enhancedTestCases.length);
@@ -5477,30 +6597,53 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
 
         const formattedResult = FormatProcessor.format(resultPayload, format as any);
-        const resultText = typeof formattedResult === 'string' ? formattedResult : JSON.stringify(formattedResult, null, 2);
+        let resultText = typeof formattedResult === 'string' ? formattedResult : JSON.stringify(formattedResult, null, 2);
+        resultText = appendResponseSizeNotice(resultText, [
+          '- max_results: lower cap',
+          '- detail: "summary"',
+          '- count_only: true',
+        ]);
 
-        const MAX_RESPONSE_BYTES = 900_000;
         if (resultText.length > MAX_RESPONSE_BYTES) {
-          const avgItemSize = resultText.length / enhancedTestCases.length;
-          const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-          const truncated = enhancedTestCases.slice(0, Math.max(safeCount, 1));
-          const truncatedText = JSON.stringify(truncated, null, 2);
-          return { content: [{ type: "text" as const, text:
-            `Found ${allTestCases.length} total test cases for ${project_key}, returning first ${truncated.length} ` +
-            `(response truncated to stay under MCP 1MB limit).\n` +
-            `Use count_only=true to get just the count without data.\n\n${truncatedText}`
-          }] };
+          const { slice, bodyText, wasTruncated } = truncateBulkItems(
+            projectedCases,
+            resultText.length,
+            format as any,
+            (s) => ({
+              ...resultPayload,
+              test_cases: s,
+              was_truncated: true,
+              total_fetched: allTestCases.length,
+            }),
+          );
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text:
+                  `Found ${allTestCases.length} total test cases for ${project_key}, returning first ${slice.length} ` +
+                  `(response truncated to stay under MCP 1MB limit).\n` +
+                  `Use count_only=true to get just the count without data.\n\n${bodyText}`,
+              }],
+            },
+            slice.length,
+            wasTruncated,
+          );
         }
 
-        return {
-          content: [{
-            type: "text" as const,
-            text: resultText
-          }]
-        };
+        return attachBulkMetrics(
+          {
+            content: [{
+              type: "text" as const,
+              text: resultText,
+            }],
+          },
+          projectedCases.length,
+          wasTruncated,
+        );
 
       } catch (error: any) {
-        debugLog("Error in get_all_tcm_test_cases_by_project", { error: error.message, args });
+        debugLog("Error in adv_get_all_tcm_test_cases_by_project", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -5517,7 +6660,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       description: "🌳 Get ALL TCM test cases enriched with root suite ID information",
     inputSchema: {
       project_key: z.string().min(1).describe("Project key (e.g., 'android' or 'ANDROID')"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format"),
       count_only: z.boolean().default(false).describe(
         "When true, returns only the total count without test case data. " +
         "Skips hierarchy enrichment for maximum efficiency."
@@ -5597,28 +6740,46 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         const formattedResult = FormatProcessor.format(enrichedTestCases, format as any);
         const resultText = typeof formattedResult === 'string' ? formattedResult : JSON.stringify(formattedResult, null, 2);
 
-        const MAX_RESPONSE_BYTES = 900_000;
         if (resultText.length > MAX_RESPONSE_BYTES) {
-          const avgItemSize = resultText.length / enrichedTestCases.length;
-          const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-          const truncated = enrichedTestCases.slice(0, Math.max(safeCount, 1));
-          const truncatedText = JSON.stringify(truncated, null, 2);
-          return { content: [{ type: "text" as const, text:
-            `Found ${enrichedTestCases.length} total test cases with root suite IDs for ${project_key}, returning first ${truncated.length} ` +
-            `(response truncated to stay under MCP 1MB limit).\n` +
-            `Use count_only=true to get just the count without data.\n\n${truncatedText}`
-          }] };
+          const { slice, bodyText, wasTruncated } = truncateBulkItems(
+            enrichedTestCases,
+            resultText.length,
+            format as any,
+            (s) => ({
+              project_key,
+              total_fetched: enrichedTestCases.length,
+              was_truncated: true,
+              test_cases: s,
+            }),
+          );
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text:
+                  `Found ${enrichedTestCases.length} total test cases with root suite IDs for ${project_key}, returning first ${slice.length} ` +
+                  `(response truncated to stay under MCP 1MB limit).\n` +
+                  `Use count_only=true to get just the count without data.\n\n${bodyText}`,
+              }],
+            },
+            slice.length,
+            wasTruncated,
+          );
         }
 
-        return {
-          content: [{
-            type: "text" as const,
-            text: resultText
-          }]
-        };
+        return attachBulkMetrics(
+          {
+            content: [{
+              type: "text" as const,
+              text: resultText,
+            }],
+          },
+          enrichedTestCases.length,
+          false,
+        );
 
       } catch (error: any) {
-        debugLog("Error in get_all_tcm_test_cases_with_root_suite_id", { error: error.message, args });
+        debugLog("Error in adv_get_all_tcm_test_cases_with_root_suite_id", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -5636,7 +6797,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     inputSchema: {
       project_key: z.string().min(1).describe("Project key (e.g., 'android' or 'ANDROID')"),
       suite_id: z.number().int().positive().describe("Suite ID to find root for"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format")
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default('json').describe("Output format")
     },
       annotations: {
         readOnlyHint: true,
@@ -5680,7 +6841,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         };
 
       } catch (error: any) {
-        debugLog("Error in get_root_id_by_suite_id", { error: error.message, args });
+        debugLog("Error in adv_get_root_id_by_suite_id", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -5699,14 +6860,17 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       project_key: z.string().min(1).describe("Project key (e.g., 'MCP')"),
       suite_id: z.number().int().positive().describe("Suite ID to get test cases from"),
       include_steps: z.boolean().default(false).describe("Include detailed test steps for first few cases"),
-      format: z.enum(['dto', 'json', 'string', 'markdown']).default('json').describe("Output format"),
+      format: z.enum(['dto', 'json', 'compact', 'string', 'markdown']).default(defaultDataFormat()).describe("Output format"),
+      detail: z.enum(['summary', 'full']).default('full').describe("summary trims each case; full returns every field. Use adv_get_test_case_by_key for full body after filtering."),
+      fields: z.array(z.string()).optional().describe("Optional explicit field allow-list per test case (overrides detail)."),
       get_all: z.boolean().default(true).describe("Get all test cases (true) or paginated results (false)"),
       include_sub_suites: z.boolean().default(true).describe("Include test cases from sub-suites (if any)"),
       count_only: z.boolean().default(false).describe(
         "When true, returns only the total count of test cases in the suite without fetching data. " +
         "Efficient for metrics collection -- avoids 1MB response limit on large projects."
       ),
-      page: z.number().int().nonnegative().default(0).describe("Page number (0-based, only used if get_all=false)"),
+      page: z.number().int().nonnegative().default(0).describe("Deprecated — ignored by Zebrunner Public API. Use page_token instead (only when get_all=false)."),
+      page_token: z.string().optional().describe("Token for pagination (from previous response next_page_token). On first call, omit this."),
       size: z.number().int().positive().max(100).default(50).describe("Page size (only used if get_all=false)"),
       include_history: z.boolean().default(false).describe("When true, each test case includes a 'history' array of change log entries. Filtered to steps, preconditions, expected results, and lifecycle events (automation state changes, deprecation) by default."),
       history_filter: z.enum(['steps_only', 'events_only', 'all']).default('steps_only').describe("What to include in history. 'steps_only': step/precondition/expectedResult diffs only. 'events_only': lifecycle events only (automated, deprecated, etc.). 'all': everything. Only used when include_history=true."),
@@ -5721,9 +6885,13 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        const { project_key, suite_id, include_steps, format, get_all, include_sub_suites, count_only, page, size, include_history, history_filter, history_limit } = args;
+        const { project_key, suite_id, include_steps, format, detail, fields, get_all, include_sub_suites, count_only, page, page_token, size, include_history, history_filter, history_limit } = args;
 
-        debugLog("Smart test case retrieval by suite", { project_key, suite_id, include_steps, format, get_all, include_sub_suites, page, size });
+        const paginationWarnings = !get_all
+          ? collectNumericPageWarnings(page, page_token, DEPRECATED_PAGE_PARAM_WARNING)
+          : [];
+
+        debugLog("Smart test case retrieval by suite", { project_key, suite_id, include_steps, format, get_all, include_sub_suites, page, page_token, size });
 
         // Step 1: Get all suites to determine hierarchy
         debugLog("Fetching all suites for hierarchy analysis", { project_key, suite_id });
@@ -5812,6 +6980,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         // Step 5: Get test cases using appropriate method
         let testCases: any[];
         let filterDescription: string;
+        let paginatedNextPageToken: string | undefined;
 
         if ((isRootSuite || hasChildren) && include_sub_suites) {
           // For root suites OR suites with children, use the enhanced filtering approach
@@ -5832,22 +7001,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
               // New logic for parent suites that aren't root suites
               const childSuiteIds: number[] = [suite_id]; // Include parent suite itself
 
-              // Find ALL descendants recursively (not just direct children)
-              function findAllDescendants(parentId: number, processedSuites: any[]): number[] {
-                const descendants: number[] = [];
-                const directChildren = processedSuites.filter(s => s.parentSuiteId === parentId);
-
-                for (const child of directChildren) {
-                  descendants.push(child.id);
-                  // Recursively find descendants of this child
-                  const childDescendants = findAllDescendants(child.id, processedSuites);
-                  descendants.push(...childDescendants);
-                }
-
-                return descendants;
-              }
-
-              const allDescendants = findAllDescendants(suite_id, processedSuites);
+              const allDescendants = findAllDescendantSuiteIds(suite_id, processedSuites);
               childSuiteIds.push(...allDescendants);
 
               debugLog(`Found ${allDescendants.length} total descendants for parent suite ${suite_id}`, {
@@ -5871,34 +7025,20 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
                 }
               }
             } else {
-              // For parent suites, find ALL descendants recursively
-              function findAllDescendants(parentId: number, processedSuites: any[]): number[] {
-                const descendants: number[] = [];
-                const directChildren = processedSuites.filter(s => s.parentSuiteId === parentId);
-
-                for (const child of directChildren) {
-                  descendants.push(child.id);
-                  // Recursively find descendants of this child
-                  const childDescendants = findAllDescendants(child.id, processedSuites);
-                  descendants.push(...childDescendants);
-                }
-
-                return descendants;
-              }
-
-              const allDescendants = findAllDescendants(suite_id, processedSuites);
+              const allDescendants = findAllDescendantSuiteIds(suite_id, processedSuites);
               childSuiteIds.push(...allDescendants);
             }
 
             const filter = `testSuite.id IN [${childSuiteIds.join(',')}]`;
             const response = await client.getTestCases(project_key, {
               filter,
-              page,
+              pageToken: page_token,
               size
             });
 
             testCases = response.items;
-            filterDescription = `${isRootSuite ? 'root' : 'parent'} suite ${suite_id} with filter (${childSuiteIds.length - 1} child suites) - page ${page + 1}`;
+            paginatedNextPageToken = response._meta?.nextPageToken;
+            filterDescription = `${isRootSuite ? 'root' : 'parent'} suite ${suite_id} with filter (${childSuiteIds.length - 1} child suites) — token page`;
           }
         } else {
           // For leaf suites (no children), use direct filtering
@@ -5910,13 +7050,16 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           } else {
             const response = await client.getTestCases(project_key, {
               filter: `testSuite.id=${suite_id}`,
-              page,
+              pageToken: page_token,
               size
             });
             testCases = response.items;
-            filterDescription = `direct suite ${suite_id} - page ${page + 1}`;
+            paginatedNextPageToken = response._meta?.nextPageToken;
+            filterDescription = `direct suite ${suite_id} — token page`;
           }
         }
+
+        const fetchedCount = testCases.length;
 
         debugLog("Retrieved test cases", { count: testCases.length, filterDescription });
 
@@ -6018,62 +7161,113 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
             usesFilter: true
           },
           results: {
-            count: testCases.length,
+            fetched_count: fetchedCount,
+            count: fetchedCount,
+            returned_count: fetchedCount,
             getAllResults: get_all,
+            ...(paginatedNextPageToken ? { next_page_token: paginatedNextPageToken } : {}),
+            has_more_pages: !!paginatedNextPageToken,
             page: get_all ? undefined : page,
             size: get_all ? undefined : size,
             includesSteps: include_steps
           }
         };
 
+        if (paginationWarnings.length > 0) {
+          metadata.pagination_warnings = paginationWarnings;
+        }
+
         if (include_history) {
           const warning = getHistoryBulkWarning(testCases.length);
           if (warning) metadata.history_warning = warning;
         }
 
+        const { effectiveFields, warnings: fieldWarnings } = mergeTestCaseProjectionFields(
+          fields,
+          detail,
+          { includeHistory: include_history },
+        );
+        const projectedCases = projectTestCases(testCases, detail, effectiveFields);
+
+        if (fieldWarnings.length > 0) {
+          metadata.field_projection_warnings = fieldWarnings;
+        }
+        metadata.results.returned_count = Array.isArray(projectedCases) ? projectedCases.length : fetchedCount;
+
         const result = {
           metadata,
-          testCases
+          testCases: projectedCases
         };
 
         const formattedData = FormatProcessor.format(result, format);
 
         // Add helpful summary message
-        let summaryMessage = `✅ Found ${testCases.length} test cases from ${filterDescription}${summaryInfo}\n` +
+        let summaryMessage = `✅ Found ${fetchedCount} test cases from ${filterDescription}${summaryInfo}\n` +
           `📊 Suite: "${targetSuite.name || targetSuite.title}" (ID: ${suite_id})\n` +
           `🎯 Filter method: ${isRootSuite ? 'Root suite filtering with child suites' : hasChildren && include_sub_suites ? 'Parent suite filtering with child suites' : 'Direct suite filtering'} (filter-based)\n` +
-          `🔄 Results: ${get_all ? 'All results' : `Page ${page + 1} (size: ${size})`}\n`;
+          `🔄 Results: ${get_all ? 'All results' : paginatedNextPageToken ? `Token page (size: ${size}, more pages available)` : `Token page (size: ${size})`}\n`;
 
         if (include_steps) {
           summaryMessage += `📝 Detailed steps included for first ${Math.min(5, testCases.length)} cases\n`;
         }
 
-        const resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
+        let resultText = typeof formattedData === 'string' ? formattedData : JSON.stringify(formattedData, null, 2);
+        resultText = appendWarningsToText(resultText, paginationWarnings);
+        resultText = appendResponseSizeNotice(resultText, [
+          '- detail: "summary"',
+          '- count_only: true',
+          '- get_all: false with smaller page size',
+        ]);
 
-        const MAX_RESPONSE_BYTES = 900_000;
         if (resultText.length > MAX_RESPONSE_BYTES) {
-          const avgItemSize = resultText.length / testCases.length;
-          const safeCount = Math.floor(MAX_RESPONSE_BYTES / avgItemSize * 0.9);
-          const truncated = testCases.slice(0, Math.max(safeCount, 1));
-          const truncatedText = JSON.stringify(truncated, null, 2);
-          return { content: [{ type: "text" as const, text:
-            `Found ${testCases.length} total test cases in suite ${suite_id}, returning first ${truncated.length} ` +
-            `(response truncated to stay under MCP 1MB limit).\n` +
-            `Use count_only=true to get just the count without data.\n\n${truncatedText}`
-          }] };
+          const { slice, bodyText, wasTruncated } = truncateBulkItems(
+            projectedCases,
+            resultText.length,
+            format,
+            (s) => ({
+              metadata: {
+                ...metadata,
+                was_truncated: true,
+                truncation_reason: 'response_size_cap',
+                results: {
+                  ...metadata.results,
+                  fetched_count: fetchedCount,
+                  returned_count: s.length,
+                },
+              },
+              testCases: s,
+            }),
+          );
+          return attachBulkMetrics(
+            {
+              content: [{
+                type: "text" as const,
+                text:
+                  `Fetched ${fetchedCount} test cases in suite ${suite_id}, returning first ${slice.length} ` +
+                  `(response truncated to stay under MCP 1MB limit).\n` +
+                  `Use count_only=true to get just the count without data.\n\n${bodyText}`,
+              }],
+            },
+            slice.length,
+            wasTruncated,
+          );
         }
 
         summaryMessage += `\n${resultText}`;
 
-        return {
-          content: [{
-            type: "text" as const,
-            text: summaryMessage
-          }]
-        };
+        return attachBulkMetrics(
+          {
+            content: [{
+              type: "text" as const,
+              text: summaryMessage,
+            }],
+          },
+          projectedCases.length,
+          false,
+        );
 
       } catch (error: any) {
-        debugLog("Error in get_test_cases_by_suite_smart", { error: error.message, args });
+        debugLog("Error in adv_get_test_cases_by_suite_smart", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6096,6 +7290,16 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       launchId: z.number().int().positive().describe("Launch ID (e.g., 118685)"),
       includeLaunchDetails: z.boolean().default(true).describe("Include detailed launch information"),
       includeTestSessions: z.boolean().default(true).describe("Include test sessions data"),
+      includeJobParameters: z.boolean().default(false).describe(
+        "Include CI job parameters from Jenkins Build Now dialog (suite path, build/locale/test_run_rules defaults). " +
+        "Jenkins integration only — not available for Launch Launchers."
+      ),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include normalized source-aware status counters as siblings; raw launch/test-run payloads remain unchanged."
+      ),
+      compactArtifacts: z.boolean().default(false).describe(
+        "Add a compact artifact summary (launch-level and per-test counts + names). Use adv_list_test_artifacts for uuids/links and adv_download_artifact to read a file."
+      ),
       format: z.enum(['dto', 'json', 'string']).default('json').describe("Output format"),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
@@ -6113,7 +7317,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_launch_details called", args);
+        debugLog("adv_get_launch_details called", args);
         const result = await reportingHandlers.getLauncherDetails(args);
         if (args.chart && args.chart !== 'none') {
           const text = result?.content?.[0]?.text || '{}';
@@ -6134,7 +7338,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         }
         return result;
       } catch (error: any) {
-        debugLog("Error in get_launch_details", { error: error.message, args });
+        debugLog("Error in adv_get_launch_details", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6161,6 +7365,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       summaryOnly: z.boolean().default(false).describe("Return only statistics without full test list (most lightweight)"),
       includeLabels: z.boolean().default(false).describe("Include labels array (increases token usage)"),
       includeTestCases: z.boolean().default(false).describe("Include testCases array (increases token usage)"),
+      includeArtifacts: z.boolean().default(false).describe("Add a compact per-test artifact summary (count, files/links, names). No downloads; use adv_list_test_artifacts for uuids"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include separate launch API buckets and per-test manual-pass/known-issue classifications."
+      ),
       format: z.enum(['dto', 'json', 'string']).default('json').describe("Output format"),
       session_resolution: z.enum(['auto', 'per_test', 'launch_level']).default('auto').describe("Session duration resolution strategy: auto (launch-level first, fallback per-test), per_test, or launch_level"),
       jira_base_url: z.string().url().optional().describe("Override JIRA base URL (e.g., 'https://myproject.atlassian.net'). If not set, resolved from Zebrunner integrations or JIRA_BASE_URL env var"),
@@ -6184,14 +7392,137 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_launch_test_summary called", args);
+        debugLog("adv_get_launch_test_summary called", args);
         return await reportingHandlers.getLaunchTestSummary(args);
       } catch (error: any) {
-        debugLog("Error in get_launch_test_summary", { error: error.message, args });
+        debugLog("Error in adv_get_launch_test_summary", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
             text: `❌ Error getting launch test summary: ${error.message}`
+          }]
+        };
+      }
+    }
+  );
+
+  server.registerTool(
+    "regression_results_analyzer",
+    {
+      description: "📊 Analyze regression test results for a milestone or build: test run overview, new/top bugs, bugs per suite, and slowest tests. Accepts milestone name and/or build number to find all TCM test runs.",
+    inputSchema: {
+      project: z.union([z.enum(["web","android","ios","api"]), z.string(), z.number()])
+        .default("web")
+        .describe("Project alias (web/android/ios/api), project key, or project ID"),
+      milestone: z.string().optional()
+        .describe("Milestone name (e.g., '26.19.0'). At least one of milestone or build required"),
+      build: z.string().optional()
+        .describe("Build number (e.g., '73614'). Searched in configurations, title, description"),
+      previous_milestone: z.string().optional()
+        .describe("Previous milestone for new-bugs detection (e.g., '26.18.0')"),
+      previous_build: z.string().optional()
+        .describe("Previous build identifier for new-bugs detection"),
+      sections: z.array(z.enum(["overview","new_bugs","top_bugs","bugs_per_suite","slowest_tests"]))
+        .default(["overview","new_bugs","top_bugs","bugs_per_suite","slowest_tests"])
+        .describe("Report sections to include"),
+      top_bugs_limit: z.number().int().positive().max(20).default(5)
+        .describe("Number of top bugs to show"),
+      slowest_tests_limit: z.number().int().positive().max(20).default(5)
+        .describe("Number of slowest tests to show"),
+      jira_base_url: z.string().url().optional()
+        .describe("Override JIRA base URL (e.g., 'https://myproject.atlassian.net'). If not set, resolved from Zebrunner integrations or JIRA_BASE_URL env var"),
+      output_format: z.enum(["jira","json","markdown","detailed"]).default("markdown")
+        .describe("Output format: jira (wiki markup), json (raw data), markdown (default), or detailed"),
+      count_only: z.boolean().default(false).describe(
+        "When true, returns only the count of matched test runs and total test cases without generating the full report. " +
+        "Useful for pre-checking scope before running the full analysis."
+      ),
+      max_test_duration_ms: z.number().int().positive().optional()
+        .describe("Optional cap for slowest-tests section: exclude test cases with duration exceeding this value (in ms). Useful to filter anomalies."),
+      include_empty_suites: z.boolean().default(true)
+        .describe("When true, includes test runs with 0 linked bugs in the bugs_per_suite section. Default: true"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include only status counters derivable from TCM execution summaries; unsupported fields are marked unavailable."
+      ),
+      chart: z.enum(["none","png","html","text"]).default("none").describe(
+        "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
+      ),
+      chart_type: z.enum(["auto","pie","bar","stacked_bar","horizontal_bar","line"]).default("auto").describe(
+        "Chart type override. 'auto' picks the best type for this tool's data. Explicit value forces that chart type."
+      ),
+    },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_regression_results_analyzer called", args);
+
+        const { projectId } = await resolveProjectId(args.project);
+        const projectKey = typeof args.project === 'string'
+          ? (getProjectAliases()[args.project] || args.project)
+          : undefined;
+
+        if (!projectKey || projectKey.length === 0) {
+          throw new Error(`Invalid project: ${args.project}. Use aliases like 'android', 'ios', 'web', 'api' or direct project keys.`);
+        }
+
+        const zebrunnerBaseUrl = WIDGET_BASE_URL;
+
+        const input: RegressionAnalyzerInput = {
+          project: args.project,
+          projectKey,
+          projectId,
+          milestone: args.milestone,
+          build: args.build,
+          previous_milestone: args.previous_milestone,
+          previous_build: args.previous_build,
+          sections: args.sections,
+          top_bugs_limit: args.top_bugs_limit,
+          slowest_tests_limit: args.slowest_tests_limit,
+          jira_base_url: args.jira_base_url,
+          output_format: args.output_format,
+          count_only: args.count_only,
+          zebrunnerBaseUrl,
+          max_test_duration_ms: args.max_test_duration_ms,
+          include_empty_suites: args.include_empty_suites,
+          includeDetailedStatuses: args.includeDetailedStatuses,
+        };
+
+        if (args.chart && args.chart !== 'none') {
+          const result = await analyzeRegressionResults({ client, reportingClient }, input);
+          const text = result.content[0]?.text || "";
+          try {
+            const parsed = JSON.parse(text);
+            const overview: any[] = parsed.overview || [];
+            if (overview.length > 0) {
+              const chartConfig: ChartConfig = {
+                type: args.chart_type !== 'auto' ? args.chart_type : 'stacked_bar',
+                title: `Regression Results — ${projectKey}`,
+                labels: overview.map((r: any) => (r.title || '').slice(0, 25)),
+                datasets: [
+                  { label: 'Passed', values: overview.map((r: any) => r.passed || 0) },
+                  { label: 'Failed', values: overview.map((r: any) => r.failed || 0) },
+                  { label: 'Skipped', values: overview.map((r: any) => r.skipped || 0) },
+                ],
+              };
+              return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Regression results for ${projectKey}`);
+            }
+          } catch { /* not JSON, fall through */ }
+          return result;
+        }
+
+        return await analyzeRegressionResults({ client, reportingClient }, input);
+      } catch (error: any) {
+        debugLog("Error in adv_regression_results_analyzer", { error: error.message, args });
+        return {
+          content: [{
+            type: "text" as const,
+            text: `❌ Error analyzing regression results: ${error?.message || error}`
           }]
         };
       }
@@ -6234,6 +7565,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         "When true, resolves builds/suites but returns only the count of matched suites without generating the full report. " +
         "Useful for pre-checking how many suites will be included."
       ),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include manual-pass and known-issue breakdowns while preserving existing weekly pass-rate math."
+      ),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -6250,7 +7584,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("generate_weekly_regression_stability_report called", args);
+        debugLog("adv_generate_weekly_regression_stability_report called", args);
         return await reportingHandlers.generateWeeklyRegressionStabilityReport({
           projectKey: args.project_key,
           suites: args.suites
@@ -6271,11 +7605,12 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           outputStyle: args.output_style,
           outputFormat: args.output_format,
           count_only: args.count_only,
+          includeDetailedStatuses: args.includeDetailedStatuses,
           chart: args.chart,
           chart_type: args.chart_type,
         });
       } catch (error: any) {
-        debugLog("Error in generate_weekly_regression_stability_report", { error: error.message, args });
+        debugLog("Error in adv_generate_weekly_regression_stability_report", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6296,6 +7631,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       launchId: z.number().int().positive().describe("Launch ID (e.g., 118685)"),
       format: z.enum(['dto', 'json', 'string']).default('json').describe("Output format"),
       jira_base_url: z.string().url().optional().describe("Override JIRA base URL (e.g., 'https://myproject.atlassian.net'). If not set, resolved from Zebrunner integrations or JIRA_BASE_URL env var"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include source-aware launch buckets under testResults.detailedStatuses."
+      ),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -6312,10 +7650,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_launch_summary called", args);
+        debugLog("adv_get_launch_summary called", args);
         return await reportingHandlers.getLauncherSummary(args);
       } catch (error: any) {
-        debugLog("Error in get_launch_summary", { error: error.message, args });
+        debugLog("Error in adv_get_launch_summary", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6340,6 +7678,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       previous_build: z.string().optional().describe("Previous build identifier for baseline comparison"),
       include_test_details: z.boolean().default(false).describe("Include per-test duration listing within each duration class"),
       include_attempts_details: z.boolean().default(true).describe("Include detailed re-run attempt breakdown per launch"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include launch/test-run classifications and attempt manual-pass fields when supplied by the API."
+      ),
       format: z.enum(['dto', 'json', 'string']).default('json').describe("Output format"),
       session_resolution: z.enum(['auto', 'per_test', 'launch_level']).default('auto').describe("Session duration resolution strategy: auto (launch-level first, fallback per-test), per_test, or launch_level"),
       medium_threshold_seconds: z.number().int().positive().default(300).describe("Duration threshold (seconds) above which a test is classified as Medium. Default: 300 (5 min)"),
@@ -6360,7 +7701,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("analyze_regression_runtime called", args);
+        debugLog("adv_analyze_regression_runtime called", args);
 
         const { projectId } = await resolveProjectId(args.project);
         const resolvedKey = typeof args.project === 'string'
@@ -6378,6 +7719,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           previousBuild: args.previous_build,
           includeTestDetails: args.include_test_details,
           includeAttemptsDetails: args.include_attempts_details,
+          includeDetailedStatuses: args.includeDetailedStatuses,
           format: args.format,
           session_resolution: args.session_resolution,
           medium_threshold_seconds: args.medium_threshold_seconds,
@@ -6386,7 +7728,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           chart_type: args.chart_type,
         });
       } catch (error: any) {
-        debugLog("Error in analyze_regression_runtime", { error: error.message, args });
+        debugLog("Error in adv_analyze_regression_runtime", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6413,6 +7755,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       enrich_top_n: z.number().int().min(0).default(10).describe("Number of top automated flaky tests to enrich with TCM data (Phase 3). Set to 0 to skip."),
       limit: z.number().int().positive().max(200).default(50).describe("Max flaky tests to return"),
       include_history: z.boolean().default(false).describe("Include per-test execution timeline with dates, statuses, and MANUAL/AUTOMATED type"),
+      include_artifacts: z.boolean().default(false).describe("Attach a compact artifact summary (count, names) of each flaky test's latest failure, with launch_id and test_id for adv_list_test_artifacts. No downloads"),
       format: z.enum(['json', 'string', 'jira']).default('json').describe("Output format: json, markdown string, or Jira wiki markup"),
       count_only: z.boolean().default(false).describe(
         "When true, returns only the count of automated flaky tests found (Phase 1 only). Skips Phase 2/3."
@@ -6434,7 +7777,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("find_flaky_tests called", args);
+        debugLog("adv_find_flaky_tests called", args);
         const { projectId } = await resolveProjectId(args.project);
         const projectKey = typeof args.project === 'string'
           ? (getProjectAliases()[args.project] || args.project)
@@ -6452,13 +7795,14 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           enrich_top_n: args.enrich_top_n,
           limit: args.limit,
           include_history: args.include_history,
+          include_artifacts: args.include_artifacts,
           format: args.format,
           count_only: args.count_only,
           chart: args.chart,
           chart_type: args.chart_type,
         });
       } catch (error: any) {
-        debugLog("Error in find_flaky_tests", { error: error.message, args });
+        debugLog("Error in adv_find_flaky_tests", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6475,7 +7819,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "generate_report",
     {
-      description: "📊 (Beta) Universal report generator. Supports 6 report types: quality_dashboard (HTML+Markdown with 6 panels), coverage (per-suite test coverage table), pass_rate (per-platform with targets), runtime_efficiency (with delta vs previous milestone), executive_dashboard (standup-ready combined report), release_readiness (Go/No-Go assessment). Can generate single or multiple reports per call.",
+      description: "📊 Universal report generator. Supports 6 report types: quality_dashboard (HTML+Markdown with 6 panels), coverage (per-suite test coverage table), pass_rate (per-platform with targets), runtime_efficiency (with delta vs previous milestone), executive_dashboard (standup-ready combined report), release_readiness (Go/No-Go assessment). Can generate single or multiple reports per call.",
     inputSchema: {
       report_types: z.array(z.enum([
         'quality_dashboard', 'coverage', 'pass_rate',
@@ -6487,8 +7831,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         "Project aliases or keys (e.g., ['android', 'ios'] or ['MCP', 'DEF'])"
       ),
       period: z.enum(ALL_PERIODS).default("Last 30 Days").describe(
-        "Time period for the report data"
+        "Time period preset for report data (flaky/milestones always use this; widget legs use widget_period_* when set)"
       ),
+      ...widgetReportPeriodZodFields(),
       milestone: z.string().optional().describe(
         "Optional milestone filter (e.g., '25.39.0')"
       ),
@@ -6507,6 +7852,15 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       previous_milestone: z.string().optional().describe(
         "Baseline milestone for delta comparison (runtime_efficiency, release_readiness)"
       ),
+      inline: z.boolean().default(true).describe(
+        "When true (default), embed HTML dashboards and PNG charts in the response. When false, write artifacts to disk and return file paths."
+      ),
+      output_dir: z.string().optional().describe(
+        "Directory for report artifacts when inline=false. Defaults to <tmpdir>/zebrunner-reports/"
+      ),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Append source-aware widget or launch-fallback status counters without changing report calculations or artifacts."
+      ),
     },
       annotations: {
         readOnlyHint: true,
@@ -6517,20 +7871,34 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("generate_report called", args);
+        debugLog("adv_generate_report called", args);
         return await reportHandler.generateReport({
           report_types: args.report_types,
           projects: args.projects,
           period: args.period,
+          widget_period_mode: args.widget_period_mode,
+          widget_period_start_date: args.widget_period_start_date,
+          widget_period_end_date: args.widget_period_end_date,
+          widget_period_start_expression: args.widget_period_start_expression,
+          widget_period_end_expression: args.widget_period_end_expression,
+          widget_period_dynamic_from_anchor: args.widget_period_dynamic_from_anchor,
+          widget_period_dynamic_from_offset: args.widget_period_dynamic_from_offset,
+          widget_period_dynamic_from_unit: args.widget_period_dynamic_from_unit,
+          widget_period_dynamic_to_anchor: args.widget_period_dynamic_to_anchor,
+          widget_period_dynamic_to_offset: args.widget_period_dynamic_to_offset,
+          widget_period_dynamic_to_unit: args.widget_period_dynamic_to_unit,
           milestone: args.milestone,
           top_bugs_limit: args.top_bugs_limit,
           sections: args.sections,
           targets: args.targets,
           exclude_suite_patterns: args.exclude_suite_patterns,
           previous_milestone: args.previous_milestone,
+          inline: args.inline,
+          output_dir: args.output_dir,
+          includeDetailedStatuses: args.includeDetailedStatuses,
         });
       } catch (error: any) {
-        debugLog("Error in generate_report", { error: error.message, args });
+        debugLog("Error in adv_generate_report", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6552,8 +7920,9 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       projectId: z.number().int().positive().optional().describe("Project ID - alternative to projectKey"),
       includeScreenshots: z.boolean().default(true).describe("Include screenshot links"),
       includeLogs: z.boolean().default(true).describe("Include log analysis"),
-      includeArtifacts: z.boolean().default(true).describe("Include all test artifacts"),
-      includePageSource: z.boolean().default(true).describe("Include page source analysis"),
+      includeArtifacts: z.boolean().default(true).describe("List all test artifacts (page sources, logs, reference links) with names, kinds and uuids; prints an explicit 'none' line in the detailed format when the test has no artifacts"),
+      includePageSource: z.boolean().default(true).describe("Fetch the failure page source (failure_page_source*.xml) and add signals: crash/ANR dialog, permission dialog, keyboard, loading, toast, locator present/missing. Refines the error classification. Failures to fetch become a warning, never an error"),
+      redactPageSource: z.boolean().default(false).describe("Mask emails and password-node values in text derived from the page source (default: false). Full file: use adv_download_artifact"),
       includeVideo: z.boolean().default(false).describe("Include video URL"),
       analyzeSimilarFailures: z.boolean().default(true).describe("Find similar failures in the launch"),
       analyzeScreenshotsWithAI: z.boolean().default(true).describe("Download and analyze screenshots with AI (Claude Vision)"),
@@ -6578,10 +7947,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("analyze_test_failure called", args);
+        debugLog("adv_analyze_test_failure called", args);
         return await reportingHandlers.analyzeTestFailureById(args);
       } catch (error: any) {
-        debugLog("Error in analyze_test_failure", { error: error.message, args });
+        debugLog("Error in adv_analyze_test_failure", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6623,10 +7992,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_test_execution_history called", args);
+        debugLog("adv_get_test_execution_history called", args);
         return await reportingHandlers.getTestExecutionHistory(args);
       } catch (error: any) {
-        debugLog("Error in get_test_execution_history", { error: error.message, args });
+        debugLog("Error in adv_get_test_execution_history", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6640,7 +8009,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "download_test_screenshot",
     {
-      description: "📸 Download test screenshot with authentication from Zebrunner",
+      description: "📸 Download test screenshot with authentication from Zebrunner. Non-image files (e.g. failure_page_source_*.xml) are detected and delivered through the artifact download path instead of failing - prefer adv_download_artifact for those.",
     inputSchema: {
       screenshotUrl: z.string().describe("Screenshot URL (e.g., 'https://your-workspace.zebrunner.com/files/abc123' or '/files/abc123')"),
       testId: z.number().int().positive().optional().describe("Test ID for context"),
@@ -6657,10 +8026,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("download_test_screenshot called", args);
+        debugLog("adv_download_test_screenshot called", args);
         return await reportingHandlers.downloadTestScreenshot(args);
       } catch (error: any) {
-        debugLog("Error in download_test_screenshot", { error: error.message, args });
+        debugLog("Error in adv_download_test_screenshot", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6677,6 +8046,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       description: "🔍 Analyze test screenshot with OCR and visual analysis - returns image to Claude Vision for detailed analysis",
     inputSchema: {
       screenshotUrl: z.string().optional().describe("Screenshot URL to download and analyze"),
+      artifactUuid: z.string().optional().describe("File UUID of an image artifact (from adv_list_test_artifacts); shorthand for screenshotUrl '/files/<uuid>'. Non-image files are rejected with a pointer to adv_download_artifact"),
       screenshotPath: z.string().optional().describe("Local path to screenshot file"),
       testId: z.number().int().positive().optional().describe("Test ID for context"),
       enableOCR: z.boolean().default(false).describe("Enable OCR text extraction (slower)"),
@@ -6692,16 +8062,122 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("analyze_screenshot called", args);
+        debugLog("adv_analyze_screenshot called", args);
         return await reportingHandlers.analyzeScreenshotTool(args);
       } catch (error: any) {
-        debugLog("Error in analyze_screenshot", { error: error.message, args });
+        debugLog("Error in adv_analyze_screenshot", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
             text: `❌ Error analyzing screenshot: ${error.message}`
           }]
         };
+      }
+    }
+  );
+
+  // ========== Artifact tools (read-only; Public API v1 /files + Reporting artifacts) ==========
+
+  server.registerTool(
+    "list_test_artifacts",
+    {
+      description:
+        "📎 List artifacts attached by automation to a launch and/or its tests (page sources, logcat, screenshots saved as files, reference links). " +
+        "Returns slim items {scope, testId, name, kind (file|reference), uuid | url, optional contentType/size}. " +
+        "kind=file items have a uuid you can read with adv_download_artifact; kind=reference items are links only (signed query parameters are masked). " +
+        "Session video and session logs are not artifacts and are out of scope. " +
+        "💡 Pass testId to scope to one test; includeMetadata=true adds content type and size (one bulk call).",
+      inputSchema: {
+        projectKey: z.string().min(1).optional().describe("Project key (e.g., 'DEMO') - alternative to projectId"),
+        projectId: z.number().int().positive().optional().describe("Project ID - alternative to projectKey"),
+        launchId: z.number().int().positive().describe("Launch ID / test run ID (e.g., 12345)"),
+        testId: z.number().int().positive().optional().describe("Only artifacts of this test (omit for all tests in the launch)"),
+        kind: z.enum(["all", "file", "reference"]).default("all").describe("file = uploaded files (/files/<uuid>), reference = external links, all = both"),
+        nameContains: z.string().min(1).optional().describe("Case-insensitive filter on the artifact name (e.g., 'page_source')"),
+        includeLaunchLevel: z.boolean().default(true).describe("Include launch-level artifacts (e.g., the app build link)"),
+        includeMetadata: z.boolean().default(false).describe("Add contentType and sizeInBytes for file artifacts via the bulk file-metadata endpoint"),
+        limit: z.number().int().min(1).max(1000).default(200).describe("Maximum artifacts returned (default: 200)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_list_test_artifacts called", args);
+        return await reportingHandlers.artifactHandlers.listTestArtifacts(args);
+      } catch (error: any) {
+        debugLog("Error in adv_list_test_artifacts", { error: error.message, args });
+        return { content: [{ type: "text" as const, text: `❌ Error listing artifacts: ${error.message}` }] };
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_file_metadata",
+    {
+      description:
+        "🗂️ Get metadata (name, type, content type, size in bytes, upload time) for a Zebrunner file by uuid WITHOUT downloading it. " +
+        "Use before adv_download_artifact to check size and content type. Accepts a bare uuid or a '/files/<uuid>' artifact value.",
+      inputSchema: {
+        uuid: z.string().min(1).describe("File UUID (e.g., 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee') or '/files/<uuid>'"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_get_file_metadata called", args);
+        return await reportingHandlers.artifactHandlers.getFileMetadataTool(args);
+      } catch (error: any) {
+        debugLog("Error in adv_get_file_metadata", { error: error.message, args });
+        return { content: [{ type: "text" as const, text: `❌ Error getting file metadata: ${error.message}` }] };
+      }
+    }
+  );
+
+  server.registerTool(
+    "download_artifact",
+    {
+      description:
+        "⬇️ Read or save ONE test/launch artifact file exactly as attached by automation (page source XML, logs, JSON, text, binaries). " +
+        "Identify it by uuid OR by launchId + name (+ testId, + projectKey/projectId). No image decoding is performed, so XML/text never fails on 'unsupported image format'. " +
+        "Delivery: text types are returned inline by default (limit maxBytes, default 1 MiB, max 10 MiB); outputPath saves to disk (max 10 MiB, only inside the default temp folder zebrunner-artifacts/ or folders listed in ZEBRUNNER_ARTIFACT_DIRS); larger files are refused with a clear message. " +
+        "redact=true masks email addresses and password-node text/value in text artifacts (OFF by default - page sources may contain personal data when returned). " +
+        "Output reports status, size and content type only - never credentials.",
+      inputSchema: {
+        uuid: z.string().min(1).optional().describe("File UUID or '/files/<uuid>' (from adv_list_test_artifacts)"),
+        projectKey: z.string().min(1).optional().describe("Project key - required with launchId + name unless projectId is given"),
+        projectId: z.number().int().positive().optional().describe("Project ID - alternative to projectKey"),
+        launchId: z.number().int().positive().optional().describe("Launch ID, used with name to find the file"),
+        testId: z.number().int().positive().optional().describe("Test ID, used with launchId + name for test-level artifacts"),
+        name: z.string().min(1).optional().describe("Artifact name, e.g. 'failure_page_source_live.xml'"),
+        outputPath: z.string().optional().describe("Save to this path (relative = inside the default artifact folder; absolute must be inside an allowed folder). Omit to return text inline."),
+        returnContent: z.boolean().optional().describe("Return text content inline. Default: true for text types when outputPath is not set."),
+        maxBytes: z.number().int().positive().optional().describe("Inline return limit in bytes (default 1048576 = 1 MiB; hard cap 10 MiB)"),
+        redact: z.boolean().default(false).describe("Mask emails and password-node values in text content (default: false)"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_download_artifact called", args);
+        return await reportingHandlers.artifactHandlers.downloadArtifact(args);
+      } catch (error: any) {
+        debugLog("Error in adv_download_artifact", { error: error.message, args });
+        return { content: [{ type: "text" as const, text: `❌ Error downloading artifact: ${error.message}` }] };
       }
     }
   );
@@ -6725,6 +8201,8 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       analyzeSimilarFailures: z.boolean().default(true).describe("Find similar failures in project (last 30 days, top 10)"),
       includeHistoricalTrends: z.boolean().default(true).describe("Analyze test stability and flakiness (last 30 runs)"),
       includeLogCorrelation: z.boolean().default(true).describe("Correlate frames with log timestamps"),
+      includeArtifactEvidence: z.boolean().default(true).describe("List test artifacts (page source, logs, links) in an 'Artifact evidence' section"),
+      includePageSource: z.boolean().default(true).describe("Fetch the failure page source and use its signals (crash/permission dialog, keyboard, loading, toast, locator) in the analysis and prediction"),
       format: z.enum(['detailed', 'summary', 'jira']).default('detailed').describe("Output format"),
       generateVideoReport: z.boolean().default(true).describe("Generate timestamped report")
     },
@@ -6737,14 +8215,14 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        console.error("[DEBUG] analyze_test_execution_video called", JSON.stringify(args));
-        debugLog("analyze_test_execution_video called", args);
+        console.error("[DEBUG] adv_analyze_test_execution_video called", JSON.stringify(args));
+        debugLog("adv_analyze_test_execution_video called", args);
         const result = await reportingHandlers.analyzeTestExecutionVideoTool(args);
-        console.error("[DEBUG] analyze_test_execution_video completed successfully");
+        console.error("[DEBUG] adv_analyze_test_execution_video completed successfully");
         return result;
       } catch (error: any) {
-        console.error("[DEBUG] Error in analyze_test_execution_video:", error.message, error.stack);
-        debugLog("Error in analyze_test_execution_video", { error: error.message, args });
+        console.error("[DEBUG] Error in adv_analyze_test_execution_video:", error.message, error.stack);
+        debugLog("Error in adv_analyze_test_execution_video", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6766,6 +8244,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
       filterType: z.enum(['all', 'without_issues']).default('without_issues').describe("Filter: 'without_issues' = only tests without linked Jira tickets (DEFAULT), 'all' = all failed tests"),
       includeScreenshotAnalysis: z.boolean().default(false).describe("Download and analyze screenshots with AI for each test (increases analysis time)"),
       screenshotAnalysisType: z.enum(['basic', 'detailed']).default('detailed').describe("Screenshot analysis type if enabled"),
+      includeArtifacts: z.boolean().default(true).describe("List each analyzed test's artifacts (names come from the launch tests list, no extra calls)"),
+      includePageSource: z.boolean().default(false).describe("Fetch each analyzed test's failure page source and add signals per test and per error group (crash/permission dialog, keyboard, loading, locator). One download per test, capped by pageSourceMaxTests"),
+      pageSourceMaxTests: z.number().int().min(1).max(50).default(10).describe("Max page sources fetched per call when includePageSource is true (also capped by env ARTIFACT_EVIDENCE_MAX_FILES)"),
+      redactPageSource: z.boolean().default(false).describe("Mask emails and password-node values in text derived from page sources (default: false)"),
       format: z.enum(['detailed', 'summary', 'jira']).default('summary').describe("Output format: 'detailed' = full analysis, 'summary' = condensed, 'jira' = ready for Jira tickets with smart grouping"),
       jiraDetailLevel: z.enum(['basic', 'full']).default('full').describe("Jira detail level: 'basic' = fast (no deep analysis), 'full' = comprehensive with deep analysis (DEFAULT, slower but thorough)"),
       executionMode: z.enum(['sequential', 'parallel', 'batches']).default('sequential').describe("Execution mode: sequential (safe), parallel (fast), or batches (balanced)"),
@@ -6809,7 +8291,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "get_all_launches_for_project",
     {
-      description: "📋 List individual launch executions for a project with pagination. Returns launch names, statuses, and timestamps. Use this to browse or list launches, NOT for aggregated results/pass rates (use get_platform_results_by_period for that).",
+      description: "📋 List individual launch executions for a project with pagination. Returns launch names, statuses, and timestamps. Use this to browse or list launches, NOT for aggregated results/pass rates (use adv_get_platform_results_by_period for that).",
     inputSchema: {
       project: z.union([z.enum(["web","android","ios","api"]), z.string(), z.number()]).describe("Project alias (web/android/ios/api), project key, or project ID"),
       page: z.number().int().positive().default(1).describe("Page number (starts from 1)"),
@@ -6818,7 +8300,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         "When true, returns only the total count of launches without full data. " +
         "Uses API metadata for an efficient single-request count. Bypasses MCP response size limits."
       ),
-      format: z.enum(['raw', 'formatted']).default('formatted').describe("Output format - 'raw' for full API response, 'formatted' for user-friendly display"),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted').describe("Output format - 'raw' for pretty JSON API response, 'compact' for minified JSON, 'formatted' for user-friendly display"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include source-aware detailed counters for each list item; unsupported list fields are marked unavailable."
+      ),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -6835,7 +8320,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_all_launches_for_project called", args);
+        debugLog("adv_get_all_launches_for_project called", args);
 
         // Resolve project ID using the same logic as other tools
         const { projectId } = await resolveProjectId(args.project);
@@ -6853,6 +8338,15 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           page: args.page,
           pageSize: args.pageSize
         });
+        if (args.includeDetailedStatuses) {
+          launchesData.items = launchesData.items.map((launch) => ({
+            ...launch,
+            detailedStatuses: getLaunchDetailedStatusCounts(
+              launch,
+              `launch list item ${launch.id}`
+            ),
+          })) as typeof launchesData.items;
+        }
 
         if (args.chart && args.chart !== 'none') {
           const items = launchesData.items || [];
@@ -6867,6 +8361,15 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
             ],
           };
           return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Launch results for ${args.project}: ${launchesData._meta?.total || items.length} total launches`);
+        }
+
+        if (args.format === 'compact') {
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify(launchesData)
+            }]
+          };
         }
 
         if (args.format === 'raw') {
@@ -6928,6 +8431,11 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           if (total > 0) {
             output += `   📈 Results: ${passed} passed, ${failed} failed, ${skipped} skipped (${total} total)\n`;
           }
+          if (args.includeDetailedStatuses) {
+            output += `   🔎 Detailed statuses: ${JSON.stringify(
+              getLaunchDetailedStatusCounts(launch, `launch list item ${launch.id}`)
+            )}\n`;
+          }
 
           output += '\n';
         });
@@ -6940,7 +8448,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         };
 
       } catch (error: any) {
-        debugLog("Error in get_all_launches_for_project", { error: error.message, args });
+        debugLog("Error in adv_get_all_launches_for_project", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -6954,7 +8462,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
   server.registerTool(
     "get_all_launches_with_filter",
     {
-      description: "🔍 Search and filter individual launch executions by milestone, build number, or launch name. Returns matching launches with statuses. Use this to find specific launches, NOT for aggregated results/pass rates (use get_platform_results_by_period for that).",
+      description: "🔍 Search and filter individual launch executions by milestone, build number, or launch name. Returns matching launches with statuses. Use this to find specific launches, NOT for aggregated results/pass rates (use adv_get_platform_results_by_period for that).",
     inputSchema: {
       project: z.union([z.enum(["web","android","ios","api"]), z.string(), z.number()]).describe("Project alias (web/android/ios/api), project key, or project ID"),
       milestone: z.string().optional().describe("Filter by milestone name (e.g., '25.39.0')"),
@@ -6965,7 +8473,10 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
         "When true, returns only the total count of matching launches without full data. " +
         "Uses API metadata for an efficient single-request count. Bypasses MCP response size limits."
       ),
-      format: z.enum(['raw', 'formatted']).default('formatted').describe("Output format - 'raw' for full API response, 'formatted' for user-friendly display"),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted').describe("Output format - 'raw' for pretty JSON API response, 'compact' for minified JSON, 'formatted' for user-friendly display"),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include source-aware detailed counters for each list item; unsupported list fields are marked unavailable."
+      ),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -6982,7 +8493,7 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
     },
     async (args) => {
       try {
-        debugLog("get_all_launches_with_filter called", args);
+        debugLog("adv_get_all_launches_with_filter called", args);
 
         // Validate that at least one filter is provided
         if (!args.milestone && !args.query) {
@@ -7021,6 +8532,15 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           milestone: args.milestone,
           query: args.query
         });
+        if (args.includeDetailedStatuses) {
+          launchesData.items = launchesData.items.map((launch) => ({
+            ...launch,
+            detailedStatuses: getLaunchDetailedStatusCounts(
+              launch,
+              `launch list item ${launch.id}`
+            ),
+          })) as typeof launchesData.items;
+        }
 
                 if (args.chart && args.chart !== 'none') {
           const items = launchesData.items || [];
@@ -7037,7 +8557,16 @@ TWO-STEP FLOW: 1) Call with all fields (without confirm) to get a preview + conf
           return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Filtered launches for ${args.project}: ${launchesData._meta?.total || items.length} total`);
         }
 
-if (args.format === 'raw') {
+        if (args.format === 'compact') {
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify(launchesData)
+            }]
+          };
+        }
+
+        if (args.format === 'raw') {
           return {
             content: [{
               type: "text" as const,
@@ -7107,6 +8636,11 @@ if (args.format === 'raw') {
           if (total > 0) {
             output += `   📈 Results: ${passed} passed, ${failed} failed, ${skipped} skipped (${total} total)\n`;
           }
+          if (args.includeDetailedStatuses) {
+            output += `   🔎 Detailed statuses: ${JSON.stringify(
+              getLaunchDetailedStatusCounts(launch, `launch list item ${launch.id}`)
+            )}\n`;
+          }
 
           output += '\n';
         });
@@ -7119,7 +8653,7 @@ if (args.format === 'raw') {
         };
 
       } catch (error: any) {
-        debugLog("Error in get_all_launches_with_filter", { error: error.message, args });
+        debugLog("Error in adv_get_all_launches_with_filter", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -7143,23 +8677,27 @@ if (args.format === 'raw') {
     },
     async () => {
       try {
-        debugLog("test_reporting_connection called");
+        debugLog("adv_test_reporting_connection called");
         const result = await reportingClient.testConnection();
         return {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify(result, null, 2)
+              text: JSON.stringify({ mcp_version: PKG_VERSION, ...result }, null, 2)
             }
           ]
         };
       } catch (error: any) {
-        debugLog("Error in test_reporting_connection", { error: error.message });
+        debugLog("Error in adv_test_reporting_connection", { error: error.message });
         return {
           content: [
             {
               type: "text" as const,
-              text: `❌ Reporting API Connection failed: ${error.message}`
+              text: JSON.stringify({
+                mcp_version: PKG_VERSION,
+                success: false,
+                message: `Reporting API Connection failed: ${error.message}`,
+              }, null, 2)
             }
           ]
         };
@@ -7171,18 +8709,22 @@ if (args.format === 'raw') {
   server.registerTool(
     "about_mcp_tools",
     {
-      description: "📚 Discover Zebrunner MCP capabilities: tools summary/detail, prompts catalog (/commands), resources catalog (@data). Use mode='summary' for a full overview including tool, prompt, and resource counts.",
+      description: "📚 Discover Advanced Zebrunner MCP Server capabilities: tools summary/detail, prompts catalog (/commands), resources catalog (@data), or dual-MCP routing guidance. Use mode='summary' for a full overview, or mode='routing' for the table that explains when to prefer the official `zebrunner` MCP vs this server when both are connected.",
       inputSchema: {
-        mode: z.enum(["summary", "tool", "prompts", "resources", "metrics"]).default("summary")
-          .describe("summary: full overview (tools + prompts + resources counts); tool: detailed view for one tool; prompts: list all /prompts; resources: list all @resources; metrics: session tool usage stats"),
+        mode: z.enum(["summary", "tool", "prompts", "resources", "metrics", "routing"]).default("summary")
+          .describe("summary: full overview (tools + prompts + resources counts); tool: detailed view for one tool; prompts: list all /prompts; resources: list all @resources; metrics: session tool usage stats; routing: dual-MCP routing guide (official zebrunner vs Advanced Zebrunner MCP Server)"),
         tool_name: z.string().optional()
-          .describe("Tool name for mode='tool', e.g. analyze_test_execution_video"),
+          .describe("Tool name for mode='tool', e.g. adv_analyze_test_execution_video"),
         include_examples: z.boolean().default(true)
           .describe("Include example prompts (applies to summary and tool modes)"),
         include_token_estimates: z.boolean().default(true)
           .describe("Include approximate token usage ranges (applies to summary and tool modes)"),
         include_role_benefits: z.boolean().default(true)
-          .describe("Include role-based value summary (applies to summary and tool modes)")
+          .describe("Include role-based value summary (applies to summary and tool modes)"),
+        metrics_breakdown: z.boolean().default(true)
+          .describe("When mode=metrics: include per-tool format/detail breakdown table"),
+        metrics_reset: z.boolean().default(false)
+          .describe("When mode=metrics: clear session metrics after returning the report"),
       },
       annotations: {
         readOnlyHint: true,
@@ -7193,7 +8735,7 @@ if (args.format === 'raw') {
     },
     async (args) => {
       try {
-        debugLog("about_mcp_tools called", args);
+        debugLog("adv_about_mcp_tools called", args);
         const snapshot = loadToolIntelSnapshot();
 
         if (args.mode === "tool") {
@@ -7227,7 +8769,74 @@ if (args.format === 'raw') {
 
         if (args.mode === "metrics") {
           const header = `MCP version: ${snapshot.mcpVersion}\n\n`;
-          return { content: [{ type: "text" as const, text: header + toolMetrics.getSummaryMarkdown() }] };
+          const body = toolMetrics.getFullMetricsMarkdown(args.metrics_breakdown !== false);
+          if (args.metrics_reset) {
+            toolMetrics.reset();
+          }
+          return { content: [{ type: "text" as const, text: header + body }] };
+        }
+
+        if (args.mode === "routing") {
+          const routing = buildMcpRoutingContent() as {
+            title: string;
+            summary: string;
+            servers: Array<{
+              config_key: string;
+              display_name: string;
+              url?: string;
+              tool_prefix?: string;
+              best_for: string[];
+            }>;
+            tool_name_collisions: string[];
+            naming: { primary_form: string; legacy_alias: string; removal_target: string };
+            semantic_warnings: Array<{ tool: string; official_meaning: string; advanced_meaning: string }>;
+            helpful_resources: string[];
+          };
+
+          const lines: string[] = [];
+          lines.push(`# ${routing.title}`);
+          lines.push("");
+          lines.push(`MCP version: ${snapshot.mcpVersion}`);
+          lines.push("");
+          lines.push(routing.summary);
+          lines.push("");
+          lines.push("## When to use which server");
+          lines.push("");
+          for (const srv of routing.servers) {
+            const headerBits = [`**\`${srv.config_key}\`** — ${srv.display_name}`];
+            if (srv.url) headerBits.push(`URL: \`${srv.url}\``);
+            if (srv.tool_prefix) headerBits.push(`Tool prefix: \`${srv.tool_prefix}\``);
+            lines.push(`### ${headerBits[0]}`);
+            for (const extra of headerBits.slice(1)) lines.push(`- ${extra}`);
+            lines.push("");
+            lines.push("Best for:");
+            for (const item of srv.best_for) lines.push(`- ${item}`);
+            lines.push("");
+          }
+          lines.push("## Tool-name collisions (both servers expose the same name)");
+          lines.push("");
+          for (const collision of routing.tool_name_collisions) {
+            lines.push(`- \`${collision}\` → on this server: \`adv_${collision}\` (with \`${collision}\` kept as deprecated alias).`);
+          }
+          lines.push("");
+          lines.push("## Naming policy");
+          lines.push(`- Primary form: ${routing.naming.primary_form}`);
+          lines.push(`- Legacy alias: ${routing.naming.legacy_alias}`);
+          lines.push(`- ${routing.naming.removal_target}`);
+          lines.push("");
+          if (routing.semantic_warnings.length > 0) {
+            lines.push("## Semantic warnings");
+            for (const sw of routing.semantic_warnings) {
+              lines.push(`- \`${sw.tool}\``);
+              lines.push(`  - Official MCP: ${sw.official_meaning}`);
+              lines.push(`  - Advanced MCP: ${sw.advanced_meaning}`);
+            }
+            lines.push("");
+          }
+          lines.push("## More info");
+          for (const ref of routing.helpful_resources) lines.push(`- ${ref}`);
+
+          return { content: [{ type: "text" as const, text: lines.join("\n") }] };
         }
 
         const toolsSummary = markdownForAllTools(snapshot, {
@@ -7248,11 +8857,11 @@ if (args.format === 'raw') {
 
         return { content: [{ type: "text" as const, text: toolsSummary + capsSection }] };
       } catch (error: any) {
-        debugLog("Error in about_mcp_tools", { error: error.message, args });
+        debugLog("Error in adv_about_mcp_tools", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
-            text: `❌ Error in about_mcp_tools: ${error?.message || error}`
+            text: `❌ Error in adv_about_mcp_tools: ${error?.message || error}`
           }]
         };
       }
@@ -7272,7 +8881,8 @@ if (args.format === 'raw') {
         .describe("Project alias ('web', 'android', 'ios', 'api'), project key, or numeric projectId"),
       period: z.enum(ALL_PERIODS)
         .default("Last 7 Days")
-        .describe("Time period (passed to widget as-is)"),
+        .describe("Time period preset (used when period_mode is preset)"),
+      ...widgetPeriodZodFields('Last 7 Days'),
       platform: z.union([z.enum(["web","android","ios","api"]), z.array(z.string())])
         .optional()
         .describe("Platform alias or explicit array for paramsConfig.PLATFORM"),
@@ -7284,10 +8894,27 @@ if (args.format === 'raw') {
         .describe("Optional MILESTONE filter, e.g., ['25.39.0'] for milestone filtering"),
       templateId: z.number()
         .default(getTemplate().RESULTS_BY_PLATFORM)
-        .describe("Override templateId if needed"),
+        .describe("Override templateId if needed (auto-selected from view when omitted)"),
+      view: z.enum(PASS_RATE_VIEWS)
+        .default('pie')
+        .describe(
+          "Pass-rate widget view: pie (8, default), line (5), bar (3), calendar (90), pie_line (17), summary (14)",
+        ),
+      group_by: z.enum(PASS_RATE_GROUP_BY).optional().describe(
+        "GROUP_BY for bar/summary views (e.g. BUILD, PRIORITY, PLATFORM)",
+      ),
+      grouping_period: z.enum(PASS_RATE_GROUPING_PERIOD).optional().describe(
+        "Daily/weekly/monthly bucket for line and pie_line views",
+      ),
+      passed_value_threshold: z.number().int().min(0).max(100).optional().describe(
+        "Green threshold for calendar heatmap view (template 90, default 75)",
+      ),
       dashboardName: z.string().optional()
         .describe("Override dashboard title"),
-      format: z.enum(['raw', 'formatted']).default('formatted'),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted'),
+      includeDetailedStatuses: z.boolean().default(false).describe(
+        "Include widget-source known-issue counters and explicit unavailable fields without changing report math."
+      ),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -7304,40 +8931,70 @@ if (args.format === 'raw') {
     },
     async (args) => {
       try {
-        debugLog("get_platform_results_by_period called", args);
+        debugLog("adv_get_platform_results_by_period called", args);
 
         // Resolve project ID with enhanced discovery and suggestions
         const { projectId } = await resolveProjectId(args.project);
 
+        const periodInput = pickWidgetPeriodInput(args);
+
+        const templateId = resolvePassRateTemplateId(args.view, args.templateId);
+        const viewExtra = buildPassRateViewExtra(args.view, {
+          group_by: args.group_by,
+          grouping_period: args.grouping_period,
+          passed_value_threshold: args.passed_value_threshold,
+        });
+
         const paramsConfig = buildParamsConfig({
           period: args.period,
+          periodInput,
           platform: args.platform ?? (typeof args.project === 'string' ? args.project : undefined),   // default to project alias
           browser: args.browser,
           milestone: args.milestone,
-          dashboardName: args.dashboardName
+          dashboardName: args.dashboardName,
+          extra: viewExtra,
         });
 
-        const data = await callWidgetSql(projectId, args.templateId, paramsConfig);
+        const data = await callWidgetSql(projectId, templateId, paramsConfig);
+        const resolvedPeriodLabel = extractResolvedPeriodLabel(Array.isArray(data) ? data : []);
+        const displayPeriod = formatWidgetPeriodLabel(periodInput, resolvedPeriodLabel, 'Last 7 Days');
 
         if (DEBUG_MODE) {
-          console.error("get_platform_results_by_period ok", {
-            projectId, templateId: args.templateId, period: args.period
+          console.error("adv_get_platform_results_by_period ok", {
+            projectId, templateId, view: args.view, period: args.period
           });
         }
 
         if (args.chart && args.chart !== 'none') {
           const rows: any[] = Array.isArray(data) ? data : [];
           if (rows.length > 0) {
+            const statusCounts = parseWidgetStatusCounts(rows);
+            if (statusCounts) {
+              const chartLabel = args.milestone.length > 0
+                ? args.milestone.join(', ')
+                : String(args.platform ?? args.project);
+              const chartConfig: ChartConfig = {
+                type: args.chart_type !== 'auto' ? args.chart_type : 'stacked_bar',
+                title: `Platform Results (${displayPeriod})`,
+                labels: [chartLabel],
+                datasets: buildStackedStatusChartDatasets(statusCounts),
+              };
+              return buildChartResponse(
+                chartConfig,
+                args.chart as 'png' | 'html' | 'text',
+                `Platform results for ${displayPeriod}`,
+              );
+            }
+
             const sampleKeys = Object.keys(rows[0]);
             debugLog("Platform chart: row keys", sampleKeys);
 
-            // Auto-discover label column: first column whose value is a non-numeric string
+            // Column-oriented widget rows (multi-platform table)
             const labelKey = sampleKeys.find(k => {
               const v = rows[0][k];
               return typeof v === 'string' && isNaN(Number(v));
             }) ?? sampleKeys[0];
 
-            // Auto-discover numeric dataset columns (passed, failed, skipped, etc.)
             const numericKeys = sampleKeys.filter(k => {
               if (k === labelKey) return false;
               const v = rows[0][k];
@@ -7360,29 +9017,46 @@ if (args.format === 'raw') {
 
             const chartConfig: ChartConfig = {
               type: args.chart_type !== 'auto' ? args.chart_type : 'stacked_bar',
-              title: `Platform Results (${args.period})`,
+              title: `Platform Results (${displayPeriod})`,
               labels,
               datasets,
             };
-            return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Platform results for ${args.period}`);
+            return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Platform results for ${displayPeriod}`);
           }
           return { content: [{ type: "text" as const, text: "No platform data to chart." }] };
         }
 
         let result;
+        const widgetCounts = parseWidgetStatusCounts(Array.isArray(data) ? data : []);
+        const detailedStatuses = args.includeDetailedStatuses
+          ? getWidgetDetailedStatusCounts(widgetCounts || {}, `platform results for ${displayPeriod}`)
+          : undefined;
+        if (args.format === 'compact') {
+          return {
+            content: [{
+              type: "text" as const,
+              text: args.includeDetailedStatuses
+                ? JSON.stringify({ data, detailedStatuses })
+                : JSON.stringify(data)
+            }]
+          };
+        }
         if (args.format === 'raw') {
-          result = data;
+          result = args.includeDetailedStatuses ? { data, detailedStatuses } : data;
         } else {
           // Format the data for better readability
           result = {
             summary: {
               project: args.project,
-              period: args.period,
+              period: displayPeriod,
+              view: args.view,
+              templateId,
               platform: args.platform ?? args.project,
               browser: args.browser.length > 0 ? args.browser : undefined,
               milestone: args.milestone.length > 0 ? args.milestone : undefined
             },
-            data: data
+            data: data,
+            ...(args.includeDetailedStatuses ? { detailedStatuses } : {})
           };
         }
 
@@ -7390,7 +9064,7 @@ if (args.format === 'raw') {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in get_platform_results_by_period", { error: error.message, args });
+        debugLog("Error in adv_get_platform_results_by_period", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -7412,7 +9086,8 @@ if (args.format === 'raw') {
         .describe("Project alias ('web', 'android', 'ios', 'api'), project key, or numeric projectId"),
       period: z.enum(ALL_PERIODS)
         .default("Last 7 Days")
-        .describe("Time period (passed to widget as-is)"),
+        .describe("Time period preset (used when period_mode is preset)"),
+      ...widgetPeriodZodFields('Last 7 Days'),
       limit: z.number().int().positive().max(100)
         .default(10)
         .describe("How many bugs to return"),
@@ -7427,7 +9102,7 @@ if (args.format === 'raw') {
       milestone: z.array(z.string())
         .default([])
         .describe("Optional MILESTONE filter, e.g., ['25.39.0'] for milestone filtering"),
-      format: z.enum(['raw', 'formatted']).default('formatted'),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted'),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -7444,20 +9119,34 @@ if (args.format === 'raw') {
     },
     async (args) => {
       try {
-        debugLog("get_top_bugs called", args);
+        debugLog("adv_get_top_bugs called", args);
 
         // Resolve project ID with enhanced discovery and suggestions
         const { projectId } = await resolveProjectId(args.project);
 
+        const periodInput = pickWidgetPeriodInput(args);
+
         // Keep PLATFORM empty by default as per your examples
         const paramsConfig = buildParamsConfig({
           period: args.period,
+          periodInput,
           platform: args.platform ?? [],
           milestone: args.milestone,
           dashboardName: "Bugs repro rate (last 7 days)"
         });
 
         const raw = await callWidgetSql(projectId, args.templateId, paramsConfig);
+        const displayPeriod = formatWidgetPeriodLabel(
+          periodInput,
+          extractResolvedPeriodLabel(Array.isArray(raw) ? raw : []),
+          'Last 7 Days',
+        );
+
+        if (args.format === 'compact') {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(raw) }]
+          };
+        }
 
         if (args.format === 'raw') {
           return {
@@ -7469,9 +9158,8 @@ if (args.format === 'raw') {
         const rows: any[] = Array.isArray(raw) ? raw : [];
 
         if (rows.length === 0) {
-          const formatValue = args.format as 'raw' | 'formatted';
           return {
-            content: [{ type: "text" as const, text: formatValue === 'raw' ? JSON.stringify(raw, null, 2) : "No bug data found" }]
+            content: [{ type: "text" as const, text: "No bug data found" }]
           };
         }
 
@@ -7541,7 +9229,7 @@ if (args.format === 'raw') {
           .slice(0, args.limit);
 
         if (DEBUG_MODE) {
-          console.error("get_top_bugs ok", {
+          console.error("adv_get_top_bugs ok", {
             projectId, templateId: args.templateId, period: args.period, returned: top.length
           });
         }
@@ -7549,23 +9237,15 @@ if (args.format === 'raw') {
         if (args.chart && args.chart !== 'none') {
           const chartConfig: ChartConfig = {
             type: args.chart_type !== 'auto' ? args.chart_type : 'horizontal_bar',
-            title: `Top ${top.length} Bugs (${args.period})`,
+            title: `Top ${top.length} Bugs (${displayPeriod})`,
             labels: top.map((b: any) => b.key),
             datasets: [{ label: 'Failures', values: top.map((b: any) => b.failures) }],
           };
-          return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Top ${top.length} bugs for ${args.period}`);
+          return buildChartResponse(chartConfig, args.chart as 'png' | 'html' | 'text', `Top ${top.length} bugs for ${displayPeriod}`);
         }
 
-        // Return formatted or raw output based on format parameter
-        const formatValue = args.format as 'raw' | 'formatted';
-        if (formatValue === 'raw') {
-          return {
-            content: [{ type: "text" as const, text: JSON.stringify(top, null, 2) }]
-          };
-        }
-
-        // Return formatted output
-        const formatted = `📊 **Top ${top.length} Most Frequent Bugs** (${args.period})\n\n` +
+        // Return formatted output (compact/raw handled above on raw widget payload)
+        const formatted = `📊 **Top ${top.length} Most Frequent Bugs** (${displayPeriod})\n\n` +
           top.map((bug, i) => {
             const rank = i + 1;
             const linkText = bug.link ? `[${bug.key}](${bug.link})` : bug.key;
@@ -7577,7 +9257,7 @@ if (args.format === 'raw') {
           content: [{ type: "text" as const, text: formatted }]
         };
       } catch (error: any) {
-        debugLog("Error in get_top_bugs", { error: error.message, args });
+        debugLog("Error in adv_get_top_bugs", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -7599,7 +9279,8 @@ if (args.format === 'raw') {
         .describe("Project alias ('web', 'android', 'ios', 'api'), project key, or numeric projectId"),
       period: z.enum(ALL_PERIODS)
         .default("Last 7 Days")
-        .describe("Time period for bug review (passed to widget as-is)"),
+        .describe("Time period preset (used when period_mode is preset)"),
+      ...widgetPeriodZodFields('Last 7 Days'),
       limit: z.number().int().positive().max(500)
         .default(100)
         .describe("Maximum number of bugs to return (default: 100, max: 500)"),
@@ -7633,32 +9314,22 @@ if (args.format === 'raw') {
     },
     async (args) => {
       try {
-        debugLog("get_bug_review called", args);
+        debugLog("adv_get_bug_review called", args);
 
         // Resolve project ID with enhanced discovery and suggestions
         const { projectId } = await resolveProjectId(args.project);
 
+        const periodInput = pickWidgetPeriodInput(args);
+
         // Build params config for bug review widget
-        const paramsConfig = {
-          BROWSER: [],
-          DEFECT: [],
-          APPLICATION: [],
-          BUILD: [],
-          PRIORITY: [],
-          RUN: [],
-          USER: [],
-          ENV: [],
-          MILESTONE: [],
-          PLATFORM: [],
-          STATUS: [],
-          LOCALE: [],
-          PERIOD: args.period,
-          ERROR_COUNT: "0",
-          dashboardName: "Bug review",
-          isReact: true
-        };
+        const paramsConfig = buildBugReviewParamsConfig({
+          period: args.period,
+          periodInput,
+        });
 
         const raw = await callWidgetSql(projectId, args.templateId, paramsConfig);
+        const resolvedPeriodLabel = extractResolvedPeriodLabel(Array.isArray(raw) ? raw : []);
+        const periodLabel = formatWidgetPeriodLabel(periodInput, resolvedPeriodLabel, 'Last 7 Days');
 
         // Normalize returned rows - widget returns array directly
         const rows: any[] = Array.isArray(raw) ? raw : [];
@@ -7708,19 +9379,17 @@ if (args.format === 'raw') {
           // Fetch failure details in parallel for all bugs with hashcodes
           const detailPromises = bugsToFetch.map(async (bug) => {
             try {
-              const failureInfoParams = {
-                PERIOD: args.period,
-                dashboardName: "Failures analysis",
-                hashcode: bug.hashcode,
-                isReact: true
-              };
+              const failureInfoParams = buildFailureWidgetParamsConfig({
+                period: args.period,
+                periodInput,
+                hashcode: bug.hashcode!,
+              });
 
-              const failureDetailsParams = {
-                PERIOD: args.period,
-                dashboardName: "Failures analysis",
-                hashcode: bug.hashcode,
-                isReact: true
-              };
+              const failureDetailsParams = buildFailureWidgetParamsConfig({
+                period: args.period,
+                periodInput,
+                hashcode: bug.hashcode!,
+              });
 
               // Fetch both widgets in parallel
               const [failureInfoRaw, failureDetailsRaw] = await Promise.all([
@@ -7757,7 +9426,7 @@ if (args.format === 'raw') {
                 : [];
 
               return {
-                hashcode: bug.hashcode,
+                hashcode: bug.hashcode!,
                 summary: summaryInfo,
                 totalFailures: failureDetails.length,
                 failures: detailsInfo
@@ -7765,7 +9434,7 @@ if (args.format === 'raw') {
             } catch (error: any) {
               debugLog(`Failed to fetch details for hashcode ${bug.hashcode}`, error.message);
               return {
-                hashcode: bug.hashcode,
+                hashcode: bug.hashcode!,
                 summary: [],
                 totalFailures: 0,
                 failures: [],
@@ -7794,7 +9463,7 @@ if (args.format === 'raw') {
         if (args.chart && args.chart !== 'none') {
           const chartConfig: ChartConfig = {
             type: args.chart_type !== 'auto' ? args.chart_type : 'pie',
-            title: `Bug Priority Distribution (${args.period})`,
+            title: `Bug Priority Distribution (${periodLabel})`,
             labels: ['Critical', 'High', 'Medium', 'Low'],
             datasets: [{
               label: 'Bugs',
@@ -7841,7 +9510,7 @@ if (args.format === 'raw') {
             content: [{ 
               type: "text" as const, 
               text: JSON.stringify({ 
-                period: args.period, 
+                period: periodLabel, 
                 totalBugs: rows.length,
                 returnedBugs: bugs.length,
                 includeFailureDetails: args.include_failure_details,
@@ -7868,7 +9537,7 @@ if (args.format === 'raw') {
         }
 
         if (args.format === 'summary') {
-          const summary = `📋 **Bug Review Summary** (${args.period})
+          const summary = `📋 **Bug Review Summary** (${periodLabel})
 
 **Total Bugs Found:** ${rows.length}
 **Showing:** ${bugs.length} bugs
@@ -7902,7 +9571,7 @@ ${bugs.length > 10 ? `\n---\n\n*...and ${bugs.length - 10} more bugs*` : ''}`;
         }
 
         // Detailed format (default)
-        const detailed = `🔍 **Comprehensive Bug Review** (${args.period})
+        const detailed = `🔍 **Comprehensive Bug Review** (${periodLabel})
 
 ## 📊 Executive Summary
 
@@ -7963,7 +9632,7 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
           content: [{ type: "text" as const, text: detailed }]
         };
       } catch (error: any) {
-        debugLog("Error in get_bug_review", { error: error.message, args });
+        debugLog("Error in adv_get_bug_review", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -7989,9 +9658,12 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
         .describe("Hashcode from bug review failure link (e.g., '1051677506')"),
       period: z.enum(ALL_PERIODS)
         .default("Last 14 Days")
-        .describe("Time period for failure analysis (passed to widget as-is)"),
+        .describe("Time period preset (used when period_mode is preset)"),
+      ...widgetPeriodZodFields('Last 14 Days'),
       format: z.enum(['detailed', 'summary', 'json']).default('detailed')
-        .describe("Output format: detailed (full info), summary (concise), or json (raw data)")
+        .describe("Output format: detailed (full info), summary (concise), or json (raw data)"),
+      include_artifacts: z.boolean().default(false)
+        .describe("Add a compact artifact summary (count + names) for up to 5 affected tests (one lookup each). Use adv_list_test_artifacts / adv_download_artifact to read files"),
     },
       annotations: {
         readOnlyHint: true,
@@ -8002,25 +9674,26 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
     },
     async (args) => {
       try {
-        debugLog("get_bug_failure_info called", args);
+        debugLog("adv_get_bug_failure_info called", args);
 
         // Resolve project ID with enhanced discovery and suggestions
         const { projectId } = await resolveProjectId(args.project);
 
-        // Build params config for both widgets
-        const failureInfoParams = {
-          PERIOD: args.period,
-          dashboardName: "Failures analysis",
-          hashcode: args.hashcode,
-          isReact: true
-        };
+        const periodInput = pickWidgetPeriodInput(args);
+        const periodLabel = formatWidgetPeriodLabel(periodInput, null, 'Last 14 Days');
 
-        const failureDetailsParams = {
-          PERIOD: args.period,
-          dashboardName: "Failures analysis",
+        // Build params config for both widgets
+        const failureInfoParams = buildFailureWidgetParamsConfig({
+          period: args.period,
+          periodInput,
           hashcode: args.hashcode,
-          isReact: true
-        };
+        });
+
+        const failureDetailsParams = buildFailureWidgetParamsConfig({
+          period: args.period,
+          periodInput,
+          hashcode: args.hashcode,
+        });
 
         // Call both widgets in parallel
         const [failureInfoRaw, failureDetailsRaw] = await Promise.all([
@@ -8058,9 +9731,30 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
             testName: testInfo.text,
             testUrl: testInfo.url,
             defectKey: defectInfo.text || "No defect",
-            defectUrl: defectInfo.url
+            defectUrl: defectInfo.url,
+            artifacts: undefined as CompactArtifactSummary | undefined | { error: string }
           };
         });
+
+        // Opt-in: compact artifact summary for the first few affected tests (RUN_ID = launch id)
+        if (args.include_artifacts) {
+          await Promise.all(detailsInfo.slice(0, 5).map(async (detail) => {
+            const launchId = Number(detail.runId);
+            const testId = Number(detail.testId);
+            if (!Number.isFinite(launchId) || !Number.isFinite(testId)) return;
+            try {
+              const t = await reportingClient.getTestById(launchId, testId, projectId);
+              detail.artifacts = compactArtifactSummary((t as any).artifacts);
+            } catch (e: any) {
+              detail.artifacts = { error: `artifacts unavailable: ${String(e?.message || e).slice(0, 120)}` };
+            }
+          }));
+        }
+        const artifactLine = (a: any, indent = ''): string => {
+          if (!a) return '';
+          if (a.error) return `\n${indent}**Artifacts:** ${a.error}`;
+          return a.count > 0 ? `\n${indent}**Artifacts:** ${a.count} (${a.names.join(', ')})` : `\n${indent}**Artifacts:** none`;
+        };
 
         // Format output based on format parameter
         if (args.format === 'json') {
@@ -8070,7 +9764,7 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
               text: JSON.stringify({ 
                 dashboardId: args.dashboardId,
                 hashcode: args.hashcode,
-                period: args.period,
+                period: periodLabel,
                 summary: summaryInfo,
                 totalFailures: detailsInfo.length,
                 failures: detailsInfo
@@ -8084,7 +9778,7 @@ ${priorityAnalysis.statistics.withoutDefects > 0 ? `- **Tracking Gap:** ${priori
 
 **Dashboard ID:** ${args.dashboardId}
 **Hashcode:** ${args.hashcode}
-**Period:** ${args.period}
+**Period:** ${periodLabel}
 
 **Overview:**
 ${summaryInfo.length > 0 ? summaryInfo.map(s => `- **${s.failureCount}** failures detected
@@ -8097,7 +9791,7 @@ ${detailsInfo.slice(0, 5).map((detail, i) => {
   const testLink = toMarkdownLink(detail.testUrl, detail.testName || `Test ${detail.testId}`);
   const defectLink = toMarkdownLink(detail.defectUrl, detail.defectKey);
   return `${i + 1}. ${testLink}
-   Run: ${detail.runName} | Defect: ${defectLink}`;
+   Run: ${detail.runName} | Defect: ${defectLink}${artifactLine(detail.artifacts, '   ')}`;
 }).join('\n\n')}
 
 ${detailsInfo.length > 5 ? `\n*...and ${detailsInfo.length - 5} more failures*` : ''}`;
@@ -8112,7 +9806,7 @@ ${detailsInfo.length > 5 ? `\n*...and ${detailsInfo.length - 5} more failures*` 
 
 **Dashboard ID:** ${args.dashboardId}
 **Hashcode:** ${args.hashcode}
-**Period:** ${args.period}
+**Period:** ${periodLabel}
 
 ---
 
@@ -8138,14 +9832,14 @@ ${detailsInfo.map((detail, i) => {
 **Run:** ${detail.runName}
 **Run ID:** ${detail.runId}
 **Test ID:** ${detail.testId}
-**Defect:** ${defectLink}`;
+**Defect:** ${defectLink}${artifactLine(detail.artifacts)}`;
 }).join('\n\n')}`;
 
         return {
           content: [{ type: "text" as const, text: detailed }]
         };
       } catch (error: any) {
-        debugLog("Error in get_bug_failure_info", { error: error.message, args });
+        debugLog("Error in adv_get_bug_failure_info", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8155,6 +9849,241 @@ ${detailsInfo.map((detail, i) => {
       }
     }
   );
+
+  // === Tool #2.3: Test case distribution by field (TCM widget 37780) ===
+  server.registerTool(
+    "get_test_case_distribution_by_field",
+    {
+      description:
+        "📊 Pie-chart distribution of test cases grouped by a TCM field (automation state, priority, custom boolean, etc.). " +
+        "Uses the dashboard widget API (template 37780) — same view as 'TEST CASES DISTRIBUTION BY FIELD' in Zebrunner UI. " +
+        "For paginated case lists or counts per automation state, use adv_get_test_cases_by_automation_state instead.",
+      inputSchema: {
+        project: z.union([z.enum(["web", "android", "ios", "api"]), z.string(), z.number()])
+          .default("web")
+          .describe("Project alias, project key, or numeric projectId"),
+        field: z.string().optional().describe(
+          "Field display name from UI (e.g. 'Automation State', 'Is Automated', 'Manual Only') — resolved via fields-layout",
+        ),
+        system_field: z.enum(SYSTEM_FIELD_DATA_TYPES as unknown as [string, ...string[]]).optional().describe(
+          "System field enum (AUTOMATION_STATE, PRIORITY, etc.) — alternative to field name",
+        ),
+        custom_field_id: z.number().int().positive().optional().describe("Raw custom field id when known"),
+        test_suite_ids: z.array(z.number().int().positive()).optional().describe(
+          "Flat list of test suite IDs to filter (matches dashboard suite selection)",
+        ),
+        root_suite_ids: z.array(z.number().int().positive()).optional().describe(
+          "Root suite IDs — expanded to all descendants when expand_descendants is true",
+        ),
+        expand_descendants: z.boolean().default(true).describe(
+          "When root_suite_ids is set, include all descendant suites in the filter",
+        ),
+        format: z.enum(['formatted', 'json', 'compact']).default('formatted'),
+        chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
+          "Optional pie chart output (png/html/text)",
+        ),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        debugLog("adv_get_test_case_distribution_by_field called", args);
+
+        const { projectId } = await resolveProjectId(args.project);
+        const aliases = getProjectAliases();
+        const projectKey =
+          typeof args.project === 'number'
+            ? String(args.project)
+            : (aliases[args.project as string] ?? String(args.project));
+
+        const fieldsLayout = await reportingClient.getFieldsLayout(projectId);
+        const resolved = resolveDistributionField(
+          {
+            field: args.field,
+            system_field: args.system_field as SystemFieldDataType | undefined,
+            custom_field_id: args.custom_field_id,
+          },
+          fieldsLayout,
+        );
+
+        let suiteIds: number[] | undefined;
+        const explicit = args.test_suite_ids ?? [];
+        const roots = args.root_suite_ids ?? [];
+
+        if (explicit.length > 0 || roots.length > 0) {
+          const allSuites = await client.getAllTestSuites(projectKey);
+          suiteIds = expandSuiteIds(allSuites, roots, explicit, args.expand_descendants);
+        }
+
+        const items = await reportingClient.getTestCaseDistributionByField(
+          projectId,
+          resolved.filter,
+          suiteIds,
+        );
+
+        const withPct = distributionWithPercents(items);
+        const total = items.reduce((s, i) => s + i.value, 0);
+
+        const summary = {
+          project: projectKey,
+          field: resolved.fieldLabel,
+          fieldType: resolved.fieldType,
+          ...(resolved.customFieldId != null ? { customFieldId: resolved.customFieldId } : {}),
+          ...(resolved.systemFieldDataType ? { systemFieldDataType: resolved.systemFieldDataType } : {}),
+          widget: TCM_WIDGET_SYSTEM_NAMES.DISTRIBUTION_BY_FIELD,
+          suiteFilter: suiteIds
+            ? { count: suiteIds.length, mode: roots.length > 0 ? 'explicit+expanded' : 'explicit' }
+            : { count: 0, mode: 'project-wide' },
+          total,
+        };
+
+        const payload = { summary, items: withPct };
+
+        if (args.format === 'compact' || args.format === 'json') {
+          return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+        }
+
+        if (args.chart !== 'none' && withPct.length > 0) {
+          const chartConfig: ChartConfig = {
+            type: 'pie',
+            title: `Distribution by ${resolved.fieldLabel}`,
+            labels: withPct.map(i => i.label),
+            datasets: [{ label: 'Cases', values: withPct.map(i => i.value) }],
+          };
+          return buildChartResponse(
+            chartConfig,
+            args.chart as 'png' | 'html' | 'text',
+            `${resolved.fieldLabel} — ${total} cases`,
+          );
+        }
+
+        const lines = [
+          `# Test case distribution by field`,
+          ``,
+          `**Project:** ${projectKey}`,
+          `**Field:** ${resolved.fieldLabel} (${resolved.fieldType})`,
+          `**Total:** ${total}`,
+          ...(suiteIds && suiteIds.length > 0 ? [`**Suites filtered:** ${suiteIds.length}`] : []),
+          ``,
+          `| Label | Count | % |`,
+          `|-------|------:|--:|`,
+          ...withPct.map(i => `| ${i.label} | ${i.value} | ${i.percent}% |`),
+        ];
+
+        return { content: [{ type: "text" as const, text: lines.join('\n') }] };
+      } catch (error: any) {
+        debugLog("Error in adv_get_test_case_distribution_by_field", { error: error.message, args });
+        return {
+          content: [{
+            type: "text" as const,
+            text: `❌ Error getting test case distribution: ${error?.message || error}`,
+          }],
+        };
+      }
+    }
+  );
+
+  registerWidgetHubTools(server, {
+    resolveProjectId,
+    reportingClient,
+    callWidgetSql,
+    debugLog,
+  });
+
+  registerTestAuthoringTrendTool(server, {
+    resolveProjectId,
+    callWidgetSql,
+    debugLog,
+  });
+
+  registerScaffoldTestCaseTool(server, {
+    client,
+    mutationClient,
+    resolveProjectKey: resolvePublicApiProjectKey,
+    projectAliases: getProjectAliases(),
+    webBaseUrl: WIDGET_BASE_URL,
+    debugLog,
+    runQualityReview: async (projectKey: string, caseKey: string): Promise<string | null> => {
+      if (!REVIEW_FILES_AVAILABLE) return null;
+      const { ZebrunnerToolHandlers } = await import("./handlers/tools.js");
+      const { ZebrunnerApiClient } = await import("./api/client.js");
+      const basicClient = new ZebrunnerApiClient(config);
+      const toolHandlers = new ZebrunnerToolHandlers(basicClient);
+      const fieldsLayout = await getFieldsLayoutForProject(projectKey);
+      const reviewResult = await toolHandlers.validateTestCase({
+        projectKey,
+        caseKey,
+        rulesFilePath: REVIEW_RULES_FILE,
+        checkpointsFilePath: REVIEW_CHECKPOINTS_FILE,
+        format: "markdown",
+        improveIfPossible: false,
+      }, fieldsLayout);
+      return reviewResult?.content?.[0]?.text ?? null;
+    },
+    runDraftValidation: async (draft): Promise<string | null> => {
+      // Advisory, pre-creation quality check against the in-memory draft.
+      const { TestCaseValidator } = await import("./utils/test-case-validator.js");
+      let validator: InstanceType<typeof TestCaseValidator>;
+      if (REVIEW_FILES_AVAILABLE) {
+        validator = await TestCaseValidator.fromMarkdownFiles(REVIEW_RULES_FILE!, REVIEW_CHECKPOINTS_FILE!);
+      } else {
+        validator = new TestCaseValidator();
+      }
+      const previewTestCase = {
+        key: "(new draft)",
+        title: draft.title,
+        preConditions: draft.preConditions,
+        steps: draft.steps.map((s) => ({ action: s.action, expectedResult: s.expectedResult })),
+        priority: draft.priorityName ? { name: draft.priorityName } : undefined,
+        automationState: draft.automationStateName ? { name: draft.automationStateName } : undefined,
+        draft: true,
+      } as any;
+      const result = await validator.validateTestCase(previewTestCase, undefined);
+      const lines: string[] = [result.summary];
+      if (result.issues.length > 0) {
+        for (const issue of result.issues) {
+          lines.push(`- [${issue.severity}] ${issue.checkpoint}: ${issue.description}${issue.suggestion ? ` → ${issue.suggestion}` : ""}`);
+        }
+      } else {
+        lines.push("- No issues found against the current rule set.");
+      }
+      return lines.join("\n");
+    },
+  });
+
+  registerAnalyzeTestImpactTool(server, {
+    client,
+    webBaseUrl: WIDGET_BASE_URL,
+    debugLog,
+  });
+
+  registerPrepareJiraAutomationPlanTool(server, {
+    client,
+    webBaseUrl: WIDGET_BASE_URL,
+    debugLog,
+    resolveProjectKey: resolvePublicApiProjectKey,
+  });
+
+  registerFindFieldHistoryChangesTool(server, {
+    client,
+    reportingClient,
+    resolveProjectId,
+    getProjectAliases,
+    debugLog,
+  });
+
+  registerBuildFieldHistoryIndexTool(server, {
+    client,
+    reportingClient,
+    resolveProjectId,
+    getProjectAliases,
+    debugLog,
+  });
 
   // === Tool #3: Get project milestones ===
   server.registerTool(
@@ -8178,7 +10107,7 @@ ${detailsInfo.map((detail, i) => {
         "When true, returns only the total count of milestones matching the status filter. " +
         "For 'all'/'completed' uses efficient API metadata; for 'incomplete'/'overdue' paginates to apply client-side filter."
       ),
-      format: z.enum(['raw', 'formatted']).default('formatted')
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted')
         .describe("Output format: raw API response or formatted data")
     },
       annotations: {
@@ -8190,7 +10119,7 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("get_project_milestones called", args);
+        debugLog("adv_get_project_milestones called", args);
 
         // Resolve project ID with enhanced discovery and suggestions
         const { projectId } = await resolveProjectId(args.project);
@@ -8280,7 +10209,7 @@ ${detailsInfo.map((detail, i) => {
         };
 
         if (DEBUG_MODE) {
-          console.error("get_project_milestones ok", {
+          console.error("adv_get_project_milestones ok", {
             projectId,
             page: args.page,
             pageSize: args.pageSize,
@@ -8291,6 +10220,11 @@ ${detailsInfo.map((detail, i) => {
         }
 
         let result;
+        if (args.format === 'compact') {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(filteredMilestonesData) }]
+          };
+        }
         if (args.format === 'raw') {
           result = filteredMilestonesData;
         } else {
@@ -8328,7 +10262,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in get_project_milestones", { error: error.message, args });
+        debugLog("Error in adv_get_project_milestones", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8349,7 +10283,7 @@ ${detailsInfo.map((detail, i) => {
         .describe("Filter by starred projects (true=only starred, false=only non-starred, undefined=all)"),
       publiclyAccessible: z.boolean().optional()
         .describe("Filter by public accessibility (true=only public, false=only private, undefined=all)"),
-      format: z.enum(['raw', 'formatted']).default('formatted')
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted')
         .describe("Output format: raw API response or formatted data"),
       includePaginationInfo: z.boolean().default(false)
         .describe("Include pagination metadata from projects-limit endpoint")
@@ -8363,7 +10297,7 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("get_available_projects called", args);
+        debugLog("adv_get_available_projects called", args);
 
         // Get projects data
         const projectsData = await reportingClient.getAvailableProjects({
@@ -8383,7 +10317,7 @@ ${detailsInfo.map((detail, i) => {
         }
 
         if (DEBUG_MODE) {
-          console.error("get_available_projects ok", {
+          console.error("adv_get_available_projects ok", {
             totalProjects: projectsData.items.length,
             starred: args.starred,
             publiclyAccessible: args.publiclyAccessible,
@@ -8392,6 +10326,15 @@ ${detailsInfo.map((detail, i) => {
         }
 
         let result;
+        if (args.format === 'compact') {
+          const compactResult = {
+            projects: projectsData,
+            ...(paginationInfo && { pagination: paginationInfo })
+          };
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(compactResult) }]
+          };
+        }
         if (args.format === 'raw') {
           result = {
             projects: projectsData,
@@ -8443,7 +10386,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in get_available_projects", { error: error.message, args });
+        debugLog("Error in adv_get_available_projects", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8478,18 +10421,35 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("validate_test_case called", args);
+        const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+        const normalized = normalizeTestCaseInput(args.caseKey, {
+          projectKeyHint: args.projectKey,
+          configuredWebUrl: webBaseUrl,
+        });
+        const resolvedArgs = FormatProcessor.resolveProjectKey({
+          ...args,
+          project_key: normalized.projectKey || args.projectKey,
+          case_key: normalized.lookupKey,
+        });
+        debugLog("adv_validate_test_case called", resolvedArgs);
 
-        // Import handlers here to avoid circular dependencies
         const { ZebrunnerToolHandlers } = await import("./handlers/tools.js");
         const { ZebrunnerApiClient } = await import("./api/client.js");
         const basicClient = new ZebrunnerApiClient(config);
         const toolHandlers = new ZebrunnerToolHandlers(basicClient);
 
-        const fieldsLayout = await getFieldsLayoutForProject(args.projectKey);
-        return await toolHandlers.validateTestCase(args, fieldsLayout);
+        const fieldsLayout = await getFieldsLayoutForProject(resolvedArgs.project_key);
+        const result = await toolHandlers.validateTestCase({
+          ...args,
+          projectKey: resolvedArgs.project_key,
+          caseKey: normalized.lookupKey,
+        }, fieldsLayout);
+        if (normalized.hostMismatchWarning && result.content?.[0]?.type === "text") {
+          result.content[0].text = prependHostWarning(result.content[0].text, normalized.hostMismatchWarning);
+        }
+        return result;
       } catch (error: any) {
-        debugLog("Error in validate_test_case", { error: error.message, args });
+        debugLog("Error in adv_validate_test_case", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8522,18 +10482,35 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("improve_test_case called", args);
+        const webBaseUrl = ZEBRUNNER_URL.replace(/\/api\/public\/v1\/?$/, "").replace(/\/+$/, "");
+        const normalized = normalizeTestCaseInput(args.caseKey, {
+          projectKeyHint: args.projectKey,
+          configuredWebUrl: webBaseUrl,
+        });
+        const resolvedArgs = FormatProcessor.resolveProjectKey({
+          ...args,
+          project_key: normalized.projectKey || args.projectKey,
+          case_key: normalized.lookupKey,
+        });
+        debugLog("adv_improve_test_case called", resolvedArgs);
 
-        // Import handlers here to avoid circular dependencies
         const { ZebrunnerToolHandlers } = await import("./handlers/tools.js");
         const { ZebrunnerApiClient } = await import("./api/client.js");
         const basicClient = new ZebrunnerApiClient(config);
         const toolHandlers = new ZebrunnerToolHandlers(basicClient);
 
-        const fieldsLayout = await getFieldsLayoutForProject(args.projectKey);
-        return await toolHandlers.improveTestCase(args, fieldsLayout);
+        const fieldsLayout = await getFieldsLayoutForProject(resolvedArgs.project_key);
+        const result = await toolHandlers.improveTestCase({
+          ...args,
+          projectKey: resolvedArgs.project_key,
+          caseKey: normalized.lookupKey,
+        }, fieldsLayout);
+        if (normalized.hostMismatchWarning && result.content?.[0]?.type === "text") {
+          result.content[0].text = prependHostWarning(result.content[0].text, normalized.hostMismatchWarning);
+        }
+        return result;
       } catch (error: any) {
-        debugLog("Error in improve_test_case", { error: error.message, args });
+        debugLog("Error in adv_improve_test_case", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8562,7 +10539,7 @@ ${detailsInfo.map((detail, i) => {
       nameFilter: z.string().optional()
         .describe("Filter by test run name (partial match)"),
       milestoneFilter: z.union([z.string(), z.number()]).optional()
-        .describe("Filter by milestone ID (use get_project_milestones to find ID) or milestone name (will be converted to ID)"),
+        .describe("Filter by milestone ID (use adv_get_project_milestones to find ID) or milestone name (will be converted to ID)"),
       buildNumberFilter: z.string().optional()
         .describe("Filter by build number (searches in configurations, title, and description)"),
       closedFilter: z.boolean().optional()
@@ -8574,7 +10551,7 @@ ${detailsInfo.map((detail, i) => {
         "When true, paginates through all pages and returns only the total count of test runs without data. " +
         "Useful for metrics and dashboards. Bypasses MCP response size limits."
       ),
-      format: z.enum(['raw', 'formatted']).default('formatted'),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted'),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -8591,7 +10568,7 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("list_test_runs called", args);
+        debugLog("adv_list_test_runs called", args);
 
         // Resolve project using dynamic resolution (same as Reporting API tools)
         const { projectId, suggestions } = await resolveProjectId(args.project);
@@ -8609,7 +10586,7 @@ ${detailsInfo.map((detail, i) => {
         const filters: string[] = [];
 
         if (args.nameFilter) {
-          filters.push(`title ~= '${args.nameFilter.replace(/'/g, "\\'")}'`);
+          filters.push(`title ~= '${sanitizeRqlString(args.nameFilter)}'`);
         }
 
         // Handle milestone filtering - need to convert name to ID if necessary
@@ -8628,7 +10605,7 @@ ${detailsInfo.map((detail, i) => {
 
               const milestone = milestonesData.items.find((m: any) => m.name === args.milestoneFilter);
               if (!milestone) {
-                throw new Error(`Milestone '${args.milestoneFilter}' not found. Use get_project_milestones to see available milestones.`);
+                throw new Error(`Milestone '${args.milestoneFilter}' not found. Use adv_get_project_milestones to see available milestones.`);
               }
               milestoneId = milestone.id;
             } catch (error: any) {
@@ -8640,7 +10617,8 @@ ${detailsInfo.map((detail, i) => {
         }
 
         if (args.buildNumberFilter) {
-          filters.push(`(configurations.optionName ~= '${args.buildNumberFilter.replace(/'/g, "\\'")}' OR title ~= '${args.buildNumberFilter.replace(/'/g, "\\'")}' OR description ~= '${args.buildNumberFilter.replace(/'/g, "\\'")}')`);
+          const sanitizedBuild = sanitizeRqlString(args.buildNumberFilter);
+          filters.push(`(configurations.optionName ~= '${sanitizedBuild}' OR title ~= '${sanitizedBuild}' OR description ~= '${sanitizedBuild}')`);
         }
 
         if (args.closedFilter !== undefined) {
@@ -8702,6 +10680,11 @@ ${detailsInfo.map((detail, i) => {
         }
 
         let result: any;
+        if (args.format === 'compact') {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(testRunsData) }]
+          };
+        }
         if (args.format === 'raw') {
           result = testRunsData;
         } else {
@@ -8717,8 +10700,9 @@ ${detailsInfo.map((detail, i) => {
               dueDate: run.milestone.dueDate
             } : null,
             environment: run.environment ? {
-              key: run.environment.key,
-              name: run.environment.name
+              id: run.environment.id,
+              key: run.environment.key ?? run.environment.name,
+              name: run.environment.name,
             } : null,
             configurations: run.configurations.map((config: any) => `${config.group.name}: ${config.option.name}`),
             requirements: run.requirements.map((req: any) => `${req.source}: ${req.reference}`),
@@ -8755,7 +10739,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in list_test_runs", { error: error.message, args });
+        debugLog("Error in adv_list_test_runs", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8776,7 +10760,7 @@ ${detailsInfo.map((detail, i) => {
       project: z.union([z.enum(["web","android","ios","api"]), z.string()])
         .default("web")
         .describe("Project alias ('web', 'android', 'ios', 'api') or project key"),
-      format: z.enum(['raw', 'formatted']).default('formatted'),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted'),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -8793,7 +10777,7 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("get_test_run_by_id called", args);
+        debugLog("adv_get_test_run_by_id called", args);
 
         // Resolve project using dynamic resolution (same as Reporting API tools)
         const { projectId, suggestions } = await resolveProjectId(args.project);
@@ -8834,6 +10818,11 @@ ${detailsInfo.map((detail, i) => {
         }
 
         let result: any;
+        if (args.format === 'compact') {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(testRunData) }]
+          };
+        }
         if (args.format === 'raw') {
           result = testRunData;
         } else {
@@ -8854,7 +10843,7 @@ ${detailsInfo.map((detail, i) => {
               } : null,
               environment: run.environment ? {
                 id: run.environment.id,
-                key: run.environment.key,
+                key: run.environment.key ?? run.environment.name,
                 name: run.environment.name
               } : null,
               configurations: run.configurations.map((config: any) => ({
@@ -8889,7 +10878,7 @@ ${detailsInfo.map((detail, i) => {
               }
             },
             projectKey,
-            note: "Use 'list_test_run_test_cases' tool to get the test cases for this test run"
+            note: "Use 'adv_list_test_run_test_cases' tool to get the test cases for this test run"
           };
         }
 
@@ -8897,7 +10886,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in get_test_run_by_id", { error: error.message, args });
+        debugLog("Error in adv_get_test_run_by_id", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -8918,7 +10907,7 @@ ${detailsInfo.map((detail, i) => {
       project: z.union([z.enum(["web","android","ios","api"]), z.string()])
         .default("web")
         .describe("Project alias ('web', 'android', 'ios', 'api') or project key"),
-      format: z.enum(['raw', 'formatted']).default('formatted'),
+      format: z.enum(['raw', 'formatted', 'compact']).default('formatted'),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -8935,7 +10924,7 @@ ${detailsInfo.map((detail, i) => {
     },
     async (args) => {
       try {
-        debugLog("list_test_run_test_cases called", args);
+        debugLog("adv_list_test_run_test_cases called", args);
 
         // Resolve project using dynamic resolution (same as Reporting API tools)
         const { projectId, suggestions } = await resolveProjectId(args.project);
@@ -8971,6 +10960,11 @@ ${detailsInfo.map((detail, i) => {
         }
 
         let result: any;
+        if (args.format === 'compact') {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(testCasesData) }]
+          };
+        }
         if (args.format === 'raw') {
           result = testCasesData;
         } else {
@@ -9031,7 +11025,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }]
         };
       } catch (error: any) {
-        debugLog("Error in list_test_run_test_cases", { error: error.message, args });
+        debugLog("Error in adv_list_test_run_test_cases", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -9043,6 +11037,70 @@ ${detailsInfo.map((detail, i) => {
   );
 
   // ========== TEST RUN SETTINGS TOOLS ==========
+
+  server.registerTool(
+    "get_test_run_environments",
+    {
+      description:
+        "List Environments configured for a project (Public API GET /environments). Use exact `name` or `id` in adv_manage_test_run — legacy `{ key }` is still accepted and resolved case-insensitively when possible.",
+      inputSchema: {
+        project: z
+          .union([z.enum(["web", "android", "ios", "api"]), z.string()])
+          .describe("Project alias ('web', 'android', 'ios', 'api') or project key"),
+        format: z.enum(["raw", "formatted"]).default("formatted").describe("Output format"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      debugLog("adv_get_test_run_environments called", args);
+
+      try {
+        await resolveProjectId(args.project);
+
+        const projectKey = resolvePublicApiProjectKey(String(args.project));
+
+        const response = await client.listEnvironments({ projectKey });
+
+        if (args.format === "raw") {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(response, null, 2) }],
+          };
+        }
+
+        const envs = response.items;
+        let result = `🌍 **Environments for Project ${projectKey}**\n\n`;
+        if (envs.length === 0) {
+          result += "No environments configured.\n";
+        } else {
+          result += `Found ${envs.length} environment${envs.length === 1 ? "" : "s"} (use \`name\` or \`id\` on test run create/update):\n\n`;
+          for (const env of envs) {
+            result += `**${env.name}** (ID: ${env.id})\n`;
+            if (env.description) {
+              result += `  ${env.description}\n`;
+            }
+            result += "\n";
+          }
+        }
+
+        return { content: [{ type: "text" as const, text: result }] };
+      } catch (error: any) {
+        debugLog("Error in adv_get_test_run_environments", { error: error.message, args });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `❌ Error getting environments: ${error?.message || error}`,
+            },
+          ],
+        };
+      }
+    },
+  );
 
   server.registerTool(
     "get_test_run_result_statuses",
@@ -9061,20 +11119,12 @@ ${detailsInfo.map((detail, i) => {
       },
     },
     async (args) => {
-      debugLog("get_test_run_result_statuses called", args);
+      debugLog("adv_get_test_run_result_statuses called", args);
 
       try {
-        // Resolve project using dynamic resolution (same as other tools)
-        const { projectId, suggestions } = await resolveProjectId(args.project);
+        await resolveProjectId(args.project);
 
-        // For Public API, we need the project key, not the project ID
-        const projectKey = typeof args.project === 'string' && args.project.length > 3
-          ? args.project
-          : getProjectAliases()[args.project as string];
-
-        if (!projectKey) {
-          throw new Error(`Invalid project: ${args.project}. ${suggestions || 'Use web, android, ios, api, or a valid project key.'}`);
-        }
+        const projectKey = resolvePublicApiProjectKey(String(args.project));
 
         const response = await client.listResultStatuses({ projectKey });
 
@@ -9111,7 +11161,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: result }]
         };
       } catch (error: any) {
-        debugLog("Error in get_test_run_result_statuses", { error: error.message, args });
+        debugLog("Error in adv_get_test_run_result_statuses", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -9139,20 +11189,12 @@ ${detailsInfo.map((detail, i) => {
       },
     },
     async (args) => {
-      debugLog("get_test_run_configuration_groups called", args);
+      debugLog("adv_get_test_run_configuration_groups called", args);
 
       try {
-        // Resolve project using dynamic resolution (same as other tools)
-        const { projectId, suggestions } = await resolveProjectId(args.project);
+        await resolveProjectId(args.project);
 
-        // For Public API, we need the project key, not the project ID
-        const projectKey = typeof args.project === 'string' && args.project.length > 3
-          ? args.project
-          : getProjectAliases()[args.project as string];
-
-        if (!projectKey) {
-          throw new Error(`Invalid project: ${args.project}. ${suggestions || 'Use web, android, ios, api, or a valid project key.'}`);
-        }
+        const projectKey = resolvePublicApiProjectKey(String(args.project));
 
         const response = await client.listConfigurationGroups({ projectKey });
 
@@ -9189,7 +11231,7 @@ ${detailsInfo.map((detail, i) => {
           content: [{ type: "text" as const, text: result }]
         };
       } catch (error: any) {
-        debugLog("Error in get_test_run_configuration_groups", { error: error.message, args });
+        debugLog("Error in adv_get_test_run_configuration_groups", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -9226,7 +11268,7 @@ ${detailsInfo.map((detail, i) => {
       try {
         const { project_key, suite_id, test_case_keys, similarity_threshold, format, include_similarity_matrix, include_clickable_links } = args;
 
-        debugLog("analyze_test_cases_duplicates called", { args });
+        debugLog("adv_analyze_test_cases_duplicates called", { args });
 
         // Import the analyzer
         const { TestCaseDuplicateAnalyzer } = await import('./utils/duplicate-analyzer.js');
@@ -9359,7 +11401,7 @@ ${detailsInfo.map((detail, i) => {
         // Format output
         if (format === 'dto' || format === 'json') {
           // Add webUrl fields to test cases if clickable links are enabled
-          const enhancedResult = {
+          const enhancedResult = capDuplicateAnalysisJson({
             ...result,
             clusters: result.clusters.map((cluster: any) => ({
               ...cluster,
@@ -9367,7 +11409,7 @@ ${detailsInfo.map((detail, i) => {
                 addTestCaseWebUrl(tc, project_key, clickableLinkConfig.baseWebUrl, clickableLinkConfig)
               )
             }))
-          };
+          }, include_similarity_matrix);
 
           return {
             content: [{
@@ -9515,7 +11557,7 @@ ${detailsInfo.map((detail, i) => {
         };
 
       } catch (error: any) {
-        debugLog("Error in analyze_test_cases_duplicates", { error: error.message, args });
+        debugLog("Error in adv_analyze_test_cases_duplicates", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -9570,7 +11612,7 @@ ${detailsInfo.map((detail, i) => {
           include_clickable_links
         } = args;
 
-        debugLog("analyze_test_cases_duplicates_semantic called", { args });
+        debugLog("adv_analyze_test_cases_duplicates_semantic called", { args });
 
         // Import the semantic analyzer
         const { SemanticDuplicateAnalyzer } = await import('./utils/semantic-duplicate-analyzer.js');
@@ -9727,7 +11769,7 @@ ${detailsInfo.map((detail, i) => {
         // Format output
         if (format === 'dto' || format === 'json') {
           // Add webUrl fields to test cases if clickable links are enabled
-          const enhancedResult = {
+          const enhancedResult = capDuplicateAnalysisJson({
             ...result,
             semanticClusters: result.semanticClusters?.map((cluster: any) => ({
               ...cluster,
@@ -9735,7 +11777,7 @@ ${detailsInfo.map((detail, i) => {
                 addTestCaseWebUrl(tc, project_key, clickableLinkConfig.baseWebUrl, clickableLinkConfig)
               )
             }))
-          };
+          }, include_similarity_matrix);
 
           return {
             content: [{
@@ -9948,7 +11990,7 @@ ${detailsInfo.map((detail, i) => {
         };
 
       } catch (error: any) {
-        debugLog("Error in analyze_test_cases_duplicates_semantic", { error: error.message, args });
+        debugLog("Error in adv_analyze_test_cases_duplicates_semantic", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -9969,7 +12011,7 @@ ${detailsInfo.map((detail, i) => {
     "Groups results by Root Suite and Feature Suite, avoiding duplicates.\n" +
     "Output formats: detailed (full hierarchy), short (summary), dto (JSON), test_run_rules (for automation tags)",
     inputSchema: {
-      project_key: z.string().min(1).describe("Project key (e.g., 'MCPAND', 'MCP')"),
+      project_key: z.string().min(1).describe("Project key (e.g., 'PROJ1', 'MCP')"),
       feature_keyword: z.string().min(1).describe("Feature keyword to search for (case-insensitive, partial match)"),
       output_format: z.enum(['detailed', 'short', 'dto', 'test_run_rules']).default('short').describe(
         "Output format: detailed, short, dto, or test_run_rules"
@@ -9977,7 +12019,7 @@ ${detailsInfo.map((detail, i) => {
       tags_format: z.enum(['by_root_suite', 'single_line']).default('by_root_suite').describe(
         "TAGS output format: by_root_suite (separate TAGS line per root suite, default) or single_line (all combined on one line)"
       ),
-      max_results: z.number().int().positive().max(2000).default(500).describe("Maximum test cases to process"),
+      max_results: z.number().int().positive().max(2000).default(defaultMaxResults(500)).describe("Maximum test cases to process"),
       chart: z.enum(['none', 'png', 'html', 'text']).default('none').describe(
         "When set, returns a chart visualization. 'png' = base64 PNG image, 'html' = Chart.js page, 'text' = ASCII chart."
       ),
@@ -10398,7 +12440,7 @@ ${detailsInfo.map((detail, i) => {
         };
 
       } catch (error: any) {
-        debugLog("Error in aggregate_test_cases_by_feature", { error: error.message, args });
+        debugLog("Error in adv_aggregate_test_cases_by_feature", { error: error.message, args });
         return {
           content: [{
             type: "text" as const,
@@ -10435,6 +12477,9 @@ async function main() {
     const { createTokenStore } = await import('./http/token-store.js');
     tokenStore = createTokenStore() ?? undefined;
 
+    const { createOAuthFlowStore } = await import('./http/oauth-flow-store.js');
+    const oauthFlowStore = createOAuthFlowStore();
+
     const mcpServerUrl = process.env.MCP_SERVER_URL ?? `http://localhost:${port}`;
 
     // --- Mode 3: Self-service OAuth (no Okta) ---
@@ -10452,6 +12497,7 @@ async function main() {
         serverUrl: mcpServerUrl,
         zebrunnerBaseUrl: ZEBRUNNER_URL,
         jwtSecret,
+        oauthFlowStore,
       });
       oauthProvider = provider;
       verifyBearer = async (token: string) => {
@@ -10479,7 +12525,7 @@ async function main() {
 
       if (oktaConfig) {
         const { createMcpOAuthProvider } = await import('./http/mcp-oauth-provider.js');
-        const provider = createMcpOAuthProvider(oktaConfig, tokenStore, ZEBRUNNER_URL);
+        const provider = createMcpOAuthProvider(oktaConfig, tokenStore, ZEBRUNNER_URL, oauthFlowStore);
         oauthProvider = provider;
 
         const { createOktaBearerVerifier } = await import('./http/oauth-provider.js');

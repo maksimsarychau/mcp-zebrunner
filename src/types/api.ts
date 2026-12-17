@@ -3,7 +3,7 @@ import { z } from "zod";
 /** API-related types and interfaces */
 
 // Output format options
-export type OutputFormat = 'dto' | 'json' | 'string' | 'markdown';
+export type OutputFormat = 'dto' | 'json' | 'compact' | 'string' | 'markdown';
 
 // Pagination options
 export interface PaginationOptions {
@@ -126,6 +126,12 @@ export const GetLauncherDetailsInputSchema = z.object({
   launchId: z.number().int().positive(),
   includeLaunchDetails: z.boolean().default(true),
   includeTestSessions: z.boolean().default(true),
+  includeJobParameters: z.boolean().default(false)
+    .describe("Jenkins Build Now job parameters only — not available for Launch Launchers"),
+  includeDetailedStatuses: z.boolean().default(false)
+    .describe("Include source-aware manual-pass and known-issue counters without changing existing totals"),
+  compactArtifacts: z.boolean().default(false)
+    .describe("Add a compact artifact summary (launch + per-test counts and names). Use adv_list_test_artifacts for uuids/links"),
   format: z.enum(['dto', 'json', 'string']).default('json')
 });
 
@@ -138,6 +144,8 @@ export const AnalyzeTestFailureInputSchema = z.object({
   includeLogs: z.boolean().default(true),
   includeArtifacts: z.boolean().default(true),
   includePageSource: z.boolean().default(true),
+  redactPageSource: z.boolean().default(false)
+    .describe("Mask emails and password-node values in text derived from the page source (default: false)"),
   includeVideo: z.boolean().default(false),
   analyzeSimilarFailures: z.boolean().default(true),
   format: z.enum(['detailed', 'summary']).default('detailed')
@@ -280,6 +288,12 @@ export const AnalyzeTestExecutionVideoInputSchema = z.object({
   includeLogCorrelation: z.boolean().default(true)
     .describe("Correlate frames with log timestamps"),
 
+  // Artifact evidence (v9.4.5)
+  includeArtifactEvidence: z.boolean().default(true)
+    .describe("List test artifacts (page source, logs, links) in an 'Artifact evidence' section"),
+  includePageSource: z.boolean().default(true)
+    .describe("Fetch the failure page source and add its signals (crash/permission dialog, keyboard, loading, toast, locator) to the analysis"),
+
   // Output Format
   format: z.enum(['detailed', 'summary', 'jira']).default('detailed')
     .describe("Output format: detailed (full analysis), summary (condensed), jira (ticket-ready)"),
@@ -291,7 +305,7 @@ export type AnalyzeTestExecutionVideoInput = z.infer<typeof AnalyzeTestExecution
 
 // Aggregate Test Cases by Feature Input Schema
 export const AggregateTestCasesByFeatureInputSchema = z.object({
-  project_key: z.string().min(1).describe("Project key (e.g., 'MCPAND', 'MCP')"),
+  project_key: z.string().min(1).describe("Project key (e.g., 'PROJ1', 'MCP')"),
   feature_keyword: z.string().min(1).describe("Feature keyword to search for (case-insensitive, partial match). Searches in title, description, preconditions, and test steps."),
   output_format: z.enum(['detailed', 'short', 'dto', 'test_run_rules']).default('short').describe(
     "Output format:\n" +

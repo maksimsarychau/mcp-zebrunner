@@ -1,5 +1,9 @@
 import "dotenv/config";
 import { EvalLayer } from "./eval-config.js";
+import {
+  buildBugReviewParamsConfig,
+  createWidgetSqlCaller,
+} from "../../src/utils/widget-sql.js";
 
 /**
  * Runtime-discovered context from real Zebrunner data.
@@ -12,6 +16,8 @@ export interface EvalDiscoveryContext {
   suiteName: string;
   testCaseKey: string;
   testCaseId: number;
+  /** Default widget period preset for eval prompts (e.g. pass-rate widgets). */
+  period: string;
 
   launchId?: number;
   launchName?: string;
@@ -20,9 +26,16 @@ export interface EvalDiscoveryContext {
   failedLaunchTestId?: number;
   milestoneName?: string;
   testRunId?: number;
+  /** Second open test run (multi-run progress eval prompts). */
+  secondTestRunId?: number;
   automationStateId?: number;
   automationStateName?: string;
   secondTestCaseKey?: string;
+  /** From live bug-review widget (template 9) for failure-info prompts. */
+  bugHashcode?: string;
+  dashboardId?: number;
+  /** Zebrunner web URL for suite-scoped Jira plan eval prompts. */
+  suiteUrl?: string;
 }
 
 interface DiscoveryDeps {
@@ -110,6 +123,7 @@ export async function discoverEvalContext(layer: EvalLayer): Promise<EvalDiscove
     throw new Error(`Project ${projectKey} has no test cases. Cannot run eval.`);
   }
 
+  const webBase = reportingBase.replace(/\/+$/, "");
   const ctx: EvalDiscoveryContext = {
     projectKey,
     projectId,
@@ -117,7 +131,11 @@ export async function discoverEvalContext(layer: EvalLayer): Promise<EvalDiscove
     suiteName: firstSuite.title || firstSuite.name || `Suite ${firstSuite.id}`,
     testCaseKey: firstCase.key || `${projectKey}-${firstCase.id}`,
     testCaseId: firstCase.id,
+    period: "Last 14 Days",
+    suiteUrl: `${webBase}/projects/${projectKey}/test-cases?suiteId=${firstSuite.id}`,
   };
+
+  await discoverBugWidgetContext(ctx, reportingBase, token, projectId);
 
   if (casesResp.items.length > 1) {
     const second = casesResp.items[1];
@@ -223,9 +241,14 @@ export async function discoverEvalContext(layer: EvalLayer): Promise<EvalDiscove
     console.error("[eval-discovery] Fetching test runs...");
     const runsResp = await publicClient.getTestRuns(projectKey, { size: 2 });
     const firstRun = runsResp.items?.[0];
+    const secondRun = runsResp.items?.[1];
     if (firstRun) {
       ctx.testRunId = firstRun.id;
       console.error(`[eval-discovery]   test run: id=${firstRun.id}`);
+    }
+    if (secondRun && secondRun.id !== firstRun?.id) {
+      ctx.secondTestRunId = secondRun.id;
+      console.error(`[eval-discovery]   second test run: id=${secondRun.id}`);
     }
   } catch {
     console.error("[eval-discovery]   Could not fetch test runs (skipped)");
@@ -242,4 +265,69 @@ function logContext(ctx: EvalDiscoveryContext): void {
     "[eval-discovery] Context:\n" +
       entries.map(([k, v]) => `  ${k}: ${v}`).join("\n")
   );
+}
+
+async function refreshBearerToken(reportingBase: string, refreshToken: string): Promise<string> {
+  const resp = await fetch(`${reportingBase}/api/iam/v1/auth/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ refreshToken }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Auth refresh failed: HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as { authToken?: string };
+  if (!data.authToken) {
+    throw new Error("Auth refresh response missing authToken");
+  }
+  return data.authToken;
+}
+
+function extractBugReviewAnchors(rows: unknown[]): { bugHashcode?: string; dashboardId?: number } {
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const rec = row as Record<string, unknown>;
+    const col = rec["#"] ?? rec.Failures ?? rec.failures ?? "";
+    const text = String(col);
+    const hashMatch = text.match(/hashcode=([^&"']+)/);
+    if (!hashMatch) continue;
+    const dashMatch = text.match(/automation-dashboards\/(\d+)/);
+    return {
+      bugHashcode: hashMatch[1],
+      dashboardId: dashMatch ? parseInt(dashMatch[1], 10) : 99,
+    };
+  }
+  return {};
+}
+
+/** Fetch bug-review widget row so failure-info eval prompts have hashcode + dashboardId. */
+async function discoverBugWidgetContext(
+  ctx: EvalDiscoveryContext,
+  reportingBase: string,
+  refreshToken: string,
+  projectId: number,
+): Promise<void> {
+  try {
+    console.error("[eval-discovery] Fetching bug-review widget for hashcode...");
+    const callWidgetSql = createWidgetSqlCaller(reportingBase, () =>
+      refreshBearerToken(reportingBase, refreshToken),
+    );
+    const params = buildBugReviewParamsConfig({ period: "Today" });
+    const rows = await callWidgetSql(projectId, 9, params);
+    const anchors = extractBugReviewAnchors(Array.isArray(rows) ? rows : []);
+    if (anchors.bugHashcode) {
+      ctx.bugHashcode = anchors.bugHashcode;
+      ctx.dashboardId = anchors.dashboardId ?? 99;
+      console.error(
+        `[eval-discovery]   bug widget: hashcode=${ctx.bugHashcode}, dashboardId=${ctx.dashboardId}`,
+      );
+    } else {
+      console.error("[eval-discovery]   No hashcode in bug-review widget (failure-info prompts may skip)");
+    }
+  } catch (err) {
+    console.error(
+      "[eval-discovery]   Bug-review widget discovery failed (skipped):",
+      err instanceof Error ? err.message : err,
+    );
+  }
 }

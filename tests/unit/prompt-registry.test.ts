@@ -11,10 +11,15 @@ import {
   buildSuiteCoveragePrompt,
   buildReviewTestCasePrompt,
   buildLaunchTriagePrompt,
+  buildRelaunchRegressionFailuresPrompt,
+  buildFeatureScopedLaunchPrompt,
+  buildJiraAutomationPlanPrompt,
   buildFlakyReviewPrompt,
   buildFindDuplicatesPrompt,
   buildDailyQaStandupPrompt,
   buildAutomationGapsPrompt,
+  buildTestImpactPrompt,
+  buildTestImpactPeriodPrompt,
   buildProjectOverviewPrompt,
   getPromptsCatalog,
   type PromptMeta,
@@ -42,7 +47,7 @@ describe("Prompt Registry Coverage", () => {
   const registeredPrompts = extractPromptRegistrations(promptSource);
 
   it("registers the expected number of prompts", () => {
-    assert.equal(registeredPrompts.length, 14, `Expected 14 prompts, got ${registeredPrompts.length}: ${registeredPrompts.join(", ")}`);
+    assert.equal(registeredPrompts.length, 22, `Expected 22 prompts, got ${registeredPrompts.length}: ${registeredPrompts.join(", ")}`);
   });
 
   it("has unique prompt names", () => {
@@ -59,11 +64,18 @@ describe("Prompt Registry Coverage", () => {
       "suite-coverage",
       "review-test-case",
       "launch-triage",
+      "relaunch-regression-failures",
+      "feature-scoped-launch",
+      "jira-automation-plan",
       "flaky-review",
       "find-duplicates",
+      "test-impact",
+      "test-impact-period",
       "daily-qa-standup",
       "automation-gaps",
       "project-overview",
+      "scaffold-test-case",
+      "create-test-case-wizard",
     ];
     for (const name of expected) {
       assert.ok(registeredPrompts.includes(name), `Missing prompt: ${name}`);
@@ -228,6 +240,163 @@ describe("Launch Triage Prompt", () => {
   });
 });
 
+describe("Relaunch Regression Failures Prompt", () => {
+  const TEST_RELAUNCH_SETTINGS = {
+    excludeLaunchNamePatterns: ["Benchmark", "LoadTest"],
+    maxLaunchesPerPlatform: 25,
+  };
+
+  const TEST_LOCALE_SETTINGS = {
+    enabled: true,
+    projectKeys: ["PROJ_A", "PROJ_B"],
+    enUsOnlyFeatureSuites: ["FeatureAlpha"],
+    suiteNameMatch: "includes" as const,
+  };
+
+  const DISABLED_LOCALE_SETTINGS = { ...TEST_LOCALE_SETTINGS, enabled: false };
+
+  it("milestone mode references discovery and rerun tools", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A,PROJ_B",
+      "1.0.0",
+      undefined,
+      undefined,
+      TEST_RELAUNCH_SETTINGS,
+      DISABLED_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("PROJ_A,PROJ_B"));
+    assert.ok(text.includes("1.0.0"));
+    assert.ok(text.includes("get_all_launches_with_filter"));
+    assert.ok(text.includes("rerun_launch_failures"));
+  });
+
+  it("mentions preview/confirm safety rules", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A",
+      "1.0.0",
+      undefined,
+      undefined,
+      TEST_RELAUNCH_SETTINGS,
+      DISABLED_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("confirm: true"));
+    assert.ok(text.includes("preview"));
+    assert.ok(text.includes("Never skip the preview step"));
+  });
+
+  it("last_7_days mode mentions startedAt and 7-day window", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A,PROJ_B,PROJ_C",
+      undefined,
+      undefined,
+      "last_7_days",
+      TEST_RELAUNCH_SETTINGS,
+      DISABLED_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("startedAt"));
+    assert.ok(text.includes("7 * 24 * 60 * 60 * 1000") || text.includes("Last 7 days"));
+    assert.ok(text.includes("windowStartMs"));
+  });
+
+  it("uses relaunchFailures config for launch exclusions", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A",
+      undefined,
+      undefined,
+      undefined,
+      TEST_RELAUNCH_SETTINGS,
+      DISABLED_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("relaunchFailures.excludeLaunchNamePatterns"));
+    assert.ok(text.includes('"Benchmark"'));
+    assert.ok(text.includes('"LoadTest"'));
+    assert.ok(text.includes("maxLaunchesPerPlatform"));
+    assert.ok(text.includes("25 launches"));
+  });
+
+  it("mentions localeTestRunRules when enabled in config", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A",
+      undefined,
+      undefined,
+      undefined,
+      TEST_RELAUNCH_SETTINGS,
+      TEST_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("localeTestRunRules"));
+    assert.ok(text.includes("PROJ_A"));
+  });
+
+  it("does not reference start_launch as rerun tool", () => {
+    const text = buildRelaunchRegressionFailuresPrompt(
+      "PROJ_A",
+      "1.0.0",
+      undefined,
+      undefined,
+      TEST_RELAUNCH_SETTINGS,
+      DISABLED_LOCALE_SETTINGS,
+    );
+    assert.ok(text.includes("Do NOT use adv_start_launch"));
+  });
+});
+
+describe("Jira Automation Plan Prompt", () => {
+  const exampleUrl =
+    "https://example.zebrunner.com/projects/TEST_PROJ/test-cases?suiteId=42";
+
+  it("references prepare_jira_automation_plan and Atlassian dedup", () => {
+    const text = buildJiraAutomationPlanPrompt(exampleUrl);
+    assert.ok(text.includes("adv_prepare_jira_automation_plan"));
+    assert.ok(text.includes("searchJiraIssuesUsingJql"));
+    assert.ok(text.includes(exampleUrl));
+    assert.ok(text.includes("STOP"));
+    assert.ok(text.includes("caseId"));
+  });
+
+  it("requires preview before Jira create", () => {
+    const text = buildJiraAutomationPlanPrompt(exampleUrl);
+    assert.ok(text.includes("Never create Jira issues"));
+    assert.ok(text.includes("Phase 3"));
+    assert.ok(text.includes("Phase 4"));
+  });
+});
+
+describe("Feature-Scoped Launch Prompt", () => {
+  it("references aggregate_test_cases_by_feature and start_launch", () => {
+    const text = buildFeatureScopedLaunchPrompt("PROJ_A", "Water", "Regression Alpha");
+    assert.ok(text.includes("aggregate_test_cases_by_feature"));
+    assert.ok(text.includes("adv_start_launch"));
+    assert.ok(text.includes("Water"));
+    assert.ok(text.includes("PROJ_A"));
+  });
+
+  it("includes suite scope when suite_name provided", () => {
+    const text = buildFeatureScopedLaunchPrompt("PROJ_A", "Water", "Regression Alpha");
+    assert.ok(text.includes("Regression Alpha"));
+    assert.ok(text.includes("Suite scope"));
+  });
+
+  it("resolves suite_path dynamically and asks user", () => {
+    const text = buildFeatureScopedLaunchPrompt("PROJ_A", "Water");
+    assert.ok(text.includes("Ask the user") || text.includes("ask the user"));
+    assert.ok(text.includes("includeJobParameters"));
+    assert.ok(!text.includes("featureScopedLaunch"));
+  });
+
+  it("builds test_run_rules TAGS guidance and one launch per root suite", () => {
+    const text = buildFeatureScopedLaunchPrompt("PROJ_A", "Water", undefined, undefined, "50977");
+    assert.ok(text.includes("TAGS=>featureSuiteId"));
+    assert.ok(text.includes("50977"));
+    assert.ok(text.includes("One Build Now launch per root suite"));
+    assert.ok(text.includes("confirm: true"));
+  });
+
+  it("supports whole-project search when no suite scope", () => {
+    const text = buildFeatureScopedLaunchPrompt("PROJ_A", "Water");
+    assert.ok(text.includes("Whole project"));
+  });
+});
+
 describe("Flaky Review Prompt", () => {
   const text = buildFlakyReviewPrompt("android");
 
@@ -318,13 +487,65 @@ describe("Project Overview Prompt", () => {
   });
 });
 
+describe("Test Impact Prompt", () => {
+  const text = buildTestImpactPrompt("PROJ2", "repo-android", "https://github.com/org/repo/pull/1");
+
+  it("references adv_analyze_test_impact", () => {
+    assert.ok(text.includes("adv_analyze_test_impact"));
+  });
+
+  it("includes gh pr view workflow", () => {
+    assert.ok(text.includes("gh pr view"));
+  });
+
+  it("includes GitHub MCP resolver option", () => {
+    assert.ok(text.includes("GitHub MCP"));
+  });
+
+  it("forbids suite_smart chain by default", () => {
+    assert.ok(text.includes("adv_get_test_cases_by_suite_smart"));
+    assert.ok(text.includes("Do NOT chain"));
+  });
+
+  it("documents change_batches for multiple PR URLs", () => {
+    const multi = buildTestImpactPrompt(
+      "PROJ2",
+      undefined,
+      undefined,
+      "https://github.com/org/repo/pull/1 https://github.com/org/repo/pull/2",
+    );
+    assert.ok(multi.includes("change_batches"));
+    assert.ok(multi.includes("PR URLs (2)"));
+  });
+});
+
+describe("Test Impact Period Prompt", () => {
+  const text = buildTestImpactPeriodPrompt(
+    "org/repo-android",
+    "2026-08-01",
+    "2026-08-21",
+    "merged",
+    "20",
+    "PROJ2",
+  );
+
+  it("references gh pr list and change_batches", () => {
+    assert.ok(text.includes("gh pr list"));
+    assert.ok(text.includes("change_batches"));
+  });
+
+  it("references adv_analyze_test_impact once", () => {
+    assert.ok(text.includes("adv_analyze_test_impact ONCE"));
+  });
+});
+
 // ── Prompt Catalog API ───────────────────────────────────────────────────────
 
 describe("getPromptsCatalog()", () => {
   const catalog = getPromptsCatalog();
 
-  it("returns exactly 14 prompts matching registered count", () => {
-    assert.equal(catalog.length, 14);
+  it("returns exactly 22 prompts matching registered count", () => {
+    assert.equal(catalog.length, 22);
   });
 
   it("every entry has required fields", () => {
@@ -369,6 +590,8 @@ describe("Prompt Hygiene", () => {
     { name: "release-readiness", fn: () => buildReleaseReadinessPrompt("TEST_PROJ") },
     { name: "suite-coverage", fn: () => buildSuiteCoveragePrompt("TEST_PROJ") },
     { name: "launch-triage", fn: () => buildLaunchTriagePrompt("TEST_PROJ") },
+    { name: "relaunch-regression-failures", fn: () => buildRelaunchRegressionFailuresPrompt("TEST_PROJ", "26.19.0") },
+    { name: "feature-scoped-launch", fn: () => buildFeatureScopedLaunchPrompt("TEST_PROJ", "Water", "Suite A") },
     { name: "flaky-review", fn: () => buildFlakyReviewPrompt("TEST_PROJ") },
     { name: "find-duplicates", fn: () => buildFindDuplicatesPrompt("TEST_PROJ") },
     { name: "daily-qa-standup", fn: () => buildDailyQaStandupPrompt("TEST_PROJ") },

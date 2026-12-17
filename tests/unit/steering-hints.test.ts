@@ -110,6 +110,12 @@ describe("Steering Hints", () => {
       assert.ok(hint.includes("import_launch_results_to_test_run"), "should suggest import");
       assert.ok(hint.includes("test_run_id: 42"), "should reference run ID");
     });
+
+    it("mentions env/config discovery", () => {
+      const hint = steeringHint("manage_test_run_create", { id: 42 });
+      assert.ok(hint.includes("adv_get_test_run_environments"));
+      assert.ok(hint.includes("adv_get_test_run_configuration_groups"));
+    });
   });
 
   describe("manage_test_run_update", () => {
@@ -117,6 +123,11 @@ describe("Steering Hints", () => {
       const hint = steeringHint("manage_test_run_update", { id: 42 });
       assert.ok(hint.includes("list_test_run_test_cases"), "should suggest listing cases");
       assert.ok(hint.includes("test_run_id: 42"), "should reference run ID");
+    });
+
+    it("mentions env/config discovery", () => {
+      const hint = steeringHint("manage_test_run_update", { id: 42 });
+      assert.ok(hint.includes("adv_get_test_run_environments"));
     });
 
     it("starts with Tip:", () => {
@@ -141,6 +152,30 @@ describe("Steering Hints", () => {
       assert.ok(hint.includes("get_test_run_by_id"), "should suggest run summary");
       assert.ok(hint.includes("77"), "should reference run ID in both hints");
     });
+
+    it("notes import does not set environment or configurations", () => {
+      const hint = steeringHint("import_launch_results", { id: 77 });
+      assert.ok(hint.includes("does not set environment"));
+      assert.ok(hint.includes('action: "update"'));
+    });
+  });
+
+  describe("rerun_launch_failures", () => {
+    it("suggests monitoring and failure analysis", () => {
+      const hint = steeringHint("rerun_launch_failures", { id: 132522 });
+      assert.ok(hint.includes("get_launch_details"), "should suggest launch details");
+      assert.ok(hint.includes("132522"), "should reference launch ID");
+      assert.ok(hint.includes("detailed_analyze_launch_failures"), "should suggest failure analysis");
+    });
+  });
+
+  describe("start_launch", () => {
+    it("suggests monitoring and rerun on failure", () => {
+      const hint = steeringHint("start_launch", { id: 140100 });
+      assert.ok(hint.includes("get_launch_details"));
+      assert.ok(hint.includes("rerun_launch_failures"));
+      assert.ok(hint.includes("localeTestRunRules"));
+    });
   });
 
   describe("edge cases", () => {
@@ -163,7 +198,7 @@ describe("Steering Hints", () => {
       const tools: SteeringTool[] = [
         "create_test_suite", "create_test_case", "create_test_case_preview",
         "update_test_case", "manage_test_run_create", "manage_test_run_update",
-        "manage_test_run_add_cases", "import_launch_results",
+        "manage_test_run_add_cases", "import_launch_results", "rerun_launch_failures", "start_launch",
       ];
       const emojiPattern = /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2702}-\u{27B0}\u{24C2}-\u{1F251}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}]/u;
       for (const tool of tools) {

@@ -39,6 +39,7 @@ services:
       MAX_PAGE_SIZE: ${MAX_PAGE_SIZE:-100}
       DEFAULT_PAGE_SIZE: ${DEFAULT_PAGE_SIZE:-10}
       ENABLE_RULES_ENGINE: ${ENABLE_RULES_ENGINE:-false}
+      TIMEOUT: ${TIMEOUT:-180000}
 
       # Node.js settings
       NODE_ENV: production
@@ -50,9 +51,11 @@ services:
     tty: true
 
     # ──────────────────────────────────────────────────────────────────────────
-    # Optional: Mount custom rules file
+    # Optional: Mount custom config and/or rules file
+    # Override zebrunner-config.json for project-specific aliases, widgets, etc.
     # ──────────────────────────────────────────────────────────────────────────
     # volumes:
+    #   - ./zebrunner-config.json:/config/zebrunner-config.json:ro
     #   - ./mcp-zebrunner-rules.md:/app/mcp-zebrunner-rules.md:ro
 
     # ──────────────────────────────────────────────────────────────────────────

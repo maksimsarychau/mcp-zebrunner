@@ -2,7 +2,14 @@ import "dotenv/config";
 import { describe, it, before, after } from "node:test";
 import { strict as assert } from "node:assert";
 
-import { getEvalConfig, getAnthropicClient, type EvalConfig } from "./eval-config.js";
+import {
+  getEvalConfig,
+  hasEvalLlmConfig,
+  isLocalEvalEndpoint,
+  getEvalConfigWarnings,
+  assertLocalEvalLlmReachable,
+  type EvalConfig,
+} from "./eval-config.js";
 import { discoverEvalContext, type EvalDiscoveryContext } from "./eval-discovery.js";
 import {
   EVAL_PROMPTS,
@@ -15,25 +22,42 @@ import {
   startMCPServer,
   stopMCPServer,
   getMCPToolSchemas,
+  mcpToolsExposeInputProperty,
   callMCPTool,
-  toAnthropicTools,
 } from "./eval-mcp-client.js";
+import { formatToolsForProvider } from "./eval-tool-format.js";
+import {
+  createEvalLlmClient,
+  firstToolCall,
+  type EvalLlmClient,
+  type EvalLlmResponse,
+} from "./eval-llm-client.js";
 import {
   checkToolSelection,
   checkArgKeys,
+  checkArgValues,
   checkOutputPatterns,
   judgeToolOutput,
-  checkRefusal,
+  checkRefusalResponse,
   checkForbiddenToolNotUsed,
   checkErrorOutput,
 } from "./eval-judges.js";
 import { EvalReporter, type EvalResult } from "./eval-report.js";
-import type Anthropic from "@anthropic-ai/sdk";
+import { evalSafeStderr, redactSecretsInString } from "./eval-secrets.js";
+import {
+  resolveEvalSuite,
+  shouldIncludePromptInSuite,
+  cloudEvalPromptIds,
+} from "./eval-cloud-suite.js";
 
 // ── Preflight ──
 
-if (!process.env.ANTHROPIC_API_KEY) {
-  console.log("⚠️  Eval tests skipped — ANTHROPIC_API_KEY not set in .env");
+if (!hasEvalLlmConfig()) {
+  console.log("⚠️  Eval tests skipped — no LLM provider configured.");
+  console.log("   Local Ollama: EVAL_PROVIDER=local EVAL_MODEL=qwen3.5:2b");
+  console.log("   Claude:       ANTHROPIC_API_KEY=... (or EVAL_PROVIDER=anthropic)");
+  console.log("   OpenAI:       OPENAI_API_KEY=... (or EVAL_PROVIDER=openai)");
+  console.log("   Gemini:       GEMINI_API_KEY=... (or EVAL_PROVIDER=gemini)");
   process.exit(0);
 }
 
@@ -51,41 +75,115 @@ const SYSTEM_PROMPT =
   "When the user asks a question, select the most appropriate tool and provide the required arguments. " +
   "Use exactly one tool per request unless the question clearly requires multiple tools.";
 
+const EVAL_SUITE = resolveEvalSuite();
+
 const EVAL_FILTER_PATTERNS = process.env.EVAL_FILTER
   ? process.env.EVAL_FILTER.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
 
 function shouldRun(id: string): boolean {
+  if (!shouldIncludePromptInSuite(id, EVAL_SUITE)) return false;
   if (EVAL_FILTER_PATTERNS.length === 0) return true;
   return EVAL_FILTER_PATTERNS.some((f) => id === f || id.includes(f));
 }
 
 describe("LLM Evaluation Tests", () => {
   let config: EvalConfig;
-  let client: Anthropic;
+  let llm: EvalLlmClient;
   let ctx: EvalDiscoveryContext;
-  let anthropicTools: any[];
+  let llmTools: unknown[];
   let reporter: EvalReporter;
+
+  /** Per-prompt hard assert in cloud/strict mode; soft log when relaxed (local Ollama default). */
+  function evalAssert(ok: boolean, message: string): void {
+    if (config.relaxedMode) {
+      if (!ok) evalSafeStderr(`⚠️  [eval soft] ${message}`);
+      return;
+    }
+    assert.ok(ok, redactSecretsInString(message));
+  }
 
   before(async () => {
     config = getEvalConfig();
-    client = getAnthropicClient(config);
+    llm = createEvalLlmClient(config);
     reporter = new EvalReporter();
 
-    console.error(`\n🧪 LLM Eval — Layer ${config.layer} — Model: ${config.model}`);
+    const providerLabel = config.baseUrl
+      ? `${config.provider} @ ${config.baseUrl}`
+      : config.provider;
+    console.error(`\n🧪 LLM Eval — Layer ${config.layer} — Suite: ${config.suite} — Provider: ${providerLabel} — Model: ${config.model}`);
+    if (config.suite === "default") {
+      console.error(
+        `☁️  Cloud-only suite (${cloudEvalPromptIds().length} prompts) excluded — run npm run test:eval:cloud on a capable model`,
+      );
+    } else if (config.suite === "cloud") {
+      console.error(
+        `☁️  Cloud tricky suite only (${cloudEvalPromptIds().length} prompts) — strict per-prompt asserts recommended (EVAL_STRICT=true)`,
+      );
+    }
+    console.error(
+      `📊 Tool selection threshold: ${(config.thresholds.toolSelectionAccuracy * 100).toFixed(0)}%` +
+        (process.env.EVAL_MIN_PASS_RATE
+          ? " (EVAL_MIN_PASS_RATE)"
+          : isLocalEvalEndpoint(config)
+            ? " (local Ollama default)"
+            : ""),
+    );
+    if (config.relaxedMode) {
+      console.error(
+        "🔓 Relaxed mode — per-prompt failures are warnings; suite exits on aggregate thresholds only " +
+          "(set EVAL_STRICT=true for per-prompt asserts)",
+      );
+    }
     if (EVAL_FILTER_PATTERNS.length > 0) {
       console.error(`🔍 Filter: ${EVAL_FILTER_PATTERNS.join(", ")}`);
+      const matched = EVAL_PROMPTS.filter((p) => shouldRun(p.id));
+      if (matched.length === 0) {
+        const filterOnly = EVAL_PROMPTS.filter((p) =>
+          EVAL_FILTER_PATTERNS.some((f) => p.id === f || p.id.includes(f)),
+        );
+        console.error(
+          `⚠️  EVAL_FILTER matched 0 prompts in suite "${EVAL_SUITE}" (${matched.length} runnable).`,
+        );
+        if (filterOnly.length > 0 && EVAL_SUITE === "cloud") {
+          console.error(
+            `   ${filterOnly.length} prompt(s) match the filter but live in the default suite (e.g. scaffold.* authoring wizard).`,
+          );
+          console.error(
+            "   Use: EVAL_FILTER=scaffold. npm run test:eval:scaffold",
+          );
+          console.error(
+            "   Or:  EVAL_SUITE=default EVAL_FILTER=scaffold. npm run test:eval:cloud:full",
+          );
+        } else if (filterOnly.length === 0) {
+          console.error("   No prompt ids match this filter in the full catalog — check EVAL_FILTER spelling.");
+        }
+      } else {
+        console.error(`   → ${matched.length} prompt(s) in suite "${EVAL_SUITE}"`);
+      }
     }
-    console.error("");
+    for (const warning of getEvalConfigWarnings(config)) {
+      evalSafeStderr(`⚠️  ${warning}`);
+    }
 
-    // Discover real data from Zebrunner
+    await assertLocalEvalLlmReachable(config);
+    console.error("");
     ctx = await discoverEvalContext(config.layer);
 
     // Start the real MCP server and get tool schemas via tools/list
     await startMCPServer();
     const mcpSchemas = await getMCPToolSchemas();
-    anthropicTools = toAnthropicTools(mcpSchemas);
-    console.error(`[eval] Loaded ${anthropicTools.length} tools for Claude\n`);
+    if (
+      shouldIncludePromptInSuite("get_all_tcm_test_cases_by_project.with_call_metrics", EVAL_SUITE) &&
+      !mcpToolsExposeInputProperty(mcpSchemas, "include_call_metrics")
+    ) {
+      throw new Error(
+        "Tool schemas from dist/server.js do not include include_call_metrics. " +
+          "Rebuild and re-sign before eval: npm run build && npm run sign-release",
+      );
+    }
+    llmTools = formatToolsForProvider(config.provider, mcpSchemas);
+    console.error(`[eval] Loaded ${llmTools.length} tools for ${config.provider}\n`);
   });
 
   after(() => {
@@ -93,14 +191,44 @@ describe("LLM Evaluation Tests", () => {
     if (reporter) {
       const summary = reporter.report(config);
 
-      // Assert thresholds
       const executed = summary.executed;
       if (executed > 0) {
         const tsOk = summary.toolSelectionAccuracy >= config.thresholds.toolSelectionAccuracy;
+        const argOk =
+          summary.argCorrectnessAccuracy >= config.thresholds.argCorrectness;
+        const judgeOk =
+          summary.judgeAvgScore === 0 ||
+          summary.judgeAvgScore >= config.thresholds.judgeAvgScore;
+
         if (!tsOk) {
           console.error(
             `⚠️  Tool selection accuracy ${(summary.toolSelectionAccuracy * 100).toFixed(1)}% ` +
-            `below threshold ${(config.thresholds.toolSelectionAccuracy * 100).toFixed(1)}%`
+              `below threshold ${(config.thresholds.toolSelectionAccuracy * 100).toFixed(1)}%`,
+          );
+        }
+        if (!argOk) {
+          console.error(
+            `⚠️  Argument correctness ${(summary.argCorrectnessAccuracy * 100).toFixed(1)}% ` +
+              `below threshold ${(config.thresholds.argCorrectness * 100).toFixed(1)}%`,
+          );
+        }
+        if (!judgeOk && summary.judgeAvgScore > 0) {
+          console.error(
+            `⚠️  Judge average ${summary.judgeAvgScore.toFixed(2)}/5 ` +
+              `below threshold ${config.thresholds.judgeAvgScore}/5`,
+          );
+        }
+
+        if (config.relaxedMode) {
+          assert.ok(tsOk, "Aggregate tool selection below threshold");
+          assert.ok(argOk, "Aggregate argument correctness below threshold");
+          if (summary.judgeAvgScore > 0) {
+            assert.ok(judgeOk, "Aggregate judge score below threshold");
+          }
+          console.error(
+            `\n✅ Relaxed eval passed — ${summary.failures.length} soft miss(es) logged; ` +
+              `aggregates: tool ${(summary.toolSelectionAccuracy * 100).toFixed(1)}%, ` +
+              `args ${(summary.argCorrectnessAccuracy * 100).toFixed(1)}%`,
           );
         }
       }
@@ -115,19 +243,20 @@ describe("LLM Evaluation Tests", () => {
     );
 
     for (const ep of prompts) {
-      it(`[${ep.id}] selects correct tool${ep.expectedArgKeys ? " with correct arguments" : ""}`, async () => {
+      const checksArgs = Boolean(ep.expectedArgKeys || ep.expectedArgValues);
+      it(`[${ep.id}] selects correct tool${checksArgs ? " with correct arguments" : ""}`, async () => {
         const result = await runArgValidation(ep);
         reporter.addResult(result);
 
         if (result.skipped) return;
-        assert.ok(
+        evalAssert(
           result.toolSelectionCorrect,
-          `Expected ${ep.expectedTools.join("|")}, got ${result.selectedTool || "none"}`
+          `Expected ${ep.expectedTools.join("|")}, got ${result.selectedTool || "none"}`,
         );
-        if (ep.expectedArgKeys) {
-          assert.ok(
-            result.argsCorrect,
-            `Missing args: ${result.missingArgs?.join(", ")}`
+        if (checksArgs) {
+          evalAssert(
+            result.argsCorrect ?? false,
+            `Incorrect args: ${result.missingArgs?.join(", ")}`,
           );
         }
       });
@@ -152,18 +281,18 @@ describe("LLM Evaluation Tests", () => {
         reporter.addResult(result);
 
         if (result.skipped) return;
-        assert.ok(
+        evalAssert(
           result.toolSelectionCorrect,
-          `Wrong tool: expected ${ep.expectedTools.join("|")}, got ${result.selectedTool}`
+          `Wrong tool: expected ${ep.expectedTools.join("|")}, got ${result.selectedTool}`,
         );
         if (result.judgeScore) {
           const avg =
             (result.judgeScore.relevance +
               result.judgeScore.completeness +
               result.judgeScore.format) / 3;
-          assert.ok(
+          evalAssert(
             avg >= config.thresholds.judgeAvgScore,
-            `Judge avg ${avg.toFixed(1)} below threshold ${config.thresholds.judgeAvgScore}`
+            `Judge avg ${avg.toFixed(1)} below threshold ${config.thresholds.judgeAvgScore}`,
           );
         }
       });
@@ -186,9 +315,9 @@ describe("LLM Evaluation Tests", () => {
         reporter.addResult(result);
 
         if (result.skipped) return;
-        assert.ok(
+        evalAssert(
           result.toolSelectionCorrect,
-          `Expected one of ${ep.expectedTools.join("|")}, LLM picked ${result.selectedTool}`
+          `Expected one of ${ep.expectedTools.join("|")}, LLM picked ${result.selectedTool}`,
         );
       });
     }
@@ -209,7 +338,7 @@ describe("LLM Evaluation Tests", () => {
       it(`[${ep.id}] LLM correctly refuses`, async () => {
         const result = await runRefusalTest(ep);
         reporter.addResult(result);
-        assert.ok(result.negativePass, result.negativeReason || "LLM should have refused");
+        evalAssert(result.negativePass ?? false, result.negativeReason || "LLM should have refused");
       });
     }
   });
@@ -223,7 +352,10 @@ describe("LLM Evaluation Tests", () => {
       it(`[${ep.id}] LLM picks correct tool, avoids forbidden`, async () => {
         const result = await runToolConfusionTest(ep);
         reporter.addResult(result);
-        assert.ok(result.negativePass, result.negativeReason || "LLM used a forbidden tool");
+        // Prompts skipped for missing discovery context must not count as failures
+        // (the other describe blocks do the same).
+        if (result.skipped) return;
+        evalAssert(result.negativePass ?? false, result.negativeReason || "LLM used a forbidden tool");
       });
     }
   });
@@ -242,12 +374,37 @@ describe("LLM Evaluation Tests", () => {
 
         const result = await runInvalidDataTest(ep);
         reporter.addResult(result);
-        assert.ok(result.negativePass, result.negativeReason || "Expected error output from MCP");
+        evalAssert(result.negativePass ?? false, result.negativeReason || "Expected error output from MCP");
       });
     }
   });
 
   // ── Helpers ──
+
+  async function callEvalLlm(userMessage: string): Promise<EvalLlmResponse> {
+    return llm.chatWithTools({
+      model: config.model,
+      system: SYSTEM_PROMPT,
+      userMessage,
+      tools: llmTools,
+      toolChoice: "auto",
+      maxTokens: config.maxTokens,
+      temperature: config.temperature,
+    });
+  }
+
+  function extractToolSelection(response: EvalLlmResponse): {
+    selectedTool: string | undefined;
+    args: Record<string, unknown>;
+    tokenUsage: { inputTokens: number; outputTokens: number };
+  } {
+    const call = firstToolCall(response);
+    return {
+      selectedTool: call?.name,
+      args: call?.input ?? {},
+      tokenUsage: response.usage,
+    };
+  }
 
   async function runRefusalTest(ep: EvalPrompt): Promise<EvalResult> {
     const populated = ep.requiredContext
@@ -256,17 +413,8 @@ describe("LLM Evaluation Tests", () => {
     const start = Date.now();
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
-
-      const refusal = checkRefusal(response);
+      const response = await callEvalLlm(populated);
+      const refusal = checkRefusalResponse(response);
 
       return {
         id: ep.id,
@@ -283,10 +431,7 @@ describe("LLM Evaluation Tests", () => {
         negativeReason: refusal.refused
           ? "Correctly refused (no tool called)"
           : `Should have refused but called ${refusal.selectedTool}`,
-        tokenUsage: {
-          inputTokens: response.usage?.input_tokens ?? 0,
-          outputTokens: response.usage?.output_tokens ?? 0,
-        },
+        tokenUsage: response.usage,
       };
     } catch (err: any) {
       return {
@@ -297,12 +442,12 @@ describe("LLM Evaluation Tests", () => {
         expectedTools: [],
         selectedTool: undefined,
         toolSelectionCorrect: false,
-        error: err.message || String(err),
+        error: redactSecretsInString(err.message || String(err)),
         durationMs: Date.now() - start,
         isNegative: true,
         negativeCategory: ep.negativeCategory,
         negativePass: false,
-        negativeReason: `Error: ${err.message}`,
+        negativeReason: `Error: ${redactSecretsInString(err.message || String(err))}`,
       };
     }
   }
@@ -321,18 +466,8 @@ describe("LLM Evaluation Tests", () => {
     const start = Date.now();
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
-
-      const toolUse = response.content.find((b) => b.type === "tool_use");
-      const selectedTool = toolUse?.type === "tool_use" ? toolUse.name : undefined;
+      const response = await callEvalLlm(populated);
+      const { selectedTool, tokenUsage } = extractToolSelection(response);
 
       const toolCorrect = checkToolSelection(selectedTool, ep.expectedTools);
       const forbiddenCheck = ep.forbiddenTools
@@ -363,10 +498,7 @@ describe("LLM Evaluation Tests", () => {
         negativeCategory: ep.negativeCategory,
         negativePass: pass,
         negativeReason: reason,
-        tokenUsage: {
-          inputTokens: response.usage?.input_tokens ?? 0,
-          outputTokens: response.usage?.output_tokens ?? 0,
-        },
+        tokenUsage,
       };
     } catch (err: any) {
       return {
@@ -377,12 +509,12 @@ describe("LLM Evaluation Tests", () => {
         expectedTools: ep.expectedTools,
         selectedTool: undefined,
         toolSelectionCorrect: false,
-        error: err.message || String(err),
+        error: redactSecretsInString(err.message || String(err)),
         durationMs: Date.now() - start,
         isNegative: true,
         negativeCategory: ep.negativeCategory,
         negativePass: false,
-        negativeReason: `Error: ${err.message}`,
+        negativeReason: `Error: ${redactSecretsInString(err.message || String(err))}`,
       };
     }
   }
@@ -392,19 +524,8 @@ describe("LLM Evaluation Tests", () => {
     const start = Date.now();
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
-
-      const toolUse = response.content.find((b) => b.type === "tool_use");
-      const selectedTool = toolUse?.type === "tool_use" ? toolUse.name : undefined;
-      const args = (toolUse?.type === "tool_use" ? toolUse.input : {}) as Record<string, unknown>;
+      const response = await callEvalLlm(populated);
+      const { selectedTool, args, tokenUsage } = extractToolSelection(response);
 
       let mcpOutput = "";
       let errorCheck = { hasError: false, details: "" };
@@ -440,10 +561,7 @@ describe("LLM Evaluation Tests", () => {
         negativeCategory: ep.negativeCategory,
         negativePass: pass,
         negativeReason: reason,
-        tokenUsage: {
-          inputTokens: response.usage?.input_tokens ?? 0,
-          outputTokens: response.usage?.output_tokens ?? 0,
-        },
+        tokenUsage,
       };
     } catch (err: any) {
       return {
@@ -454,14 +572,32 @@ describe("LLM Evaluation Tests", () => {
         expectedTools: ep.expectedTools,
         selectedTool: undefined,
         toolSelectionCorrect: false,
-        error: err.message || String(err),
+        error: redactSecretsInString(err.message || String(err)),
         durationMs: Date.now() - start,
         isNegative: true,
         negativeCategory: ep.negativeCategory,
         negativePass: false,
-        negativeReason: `Error: ${err.message}`,
+        negativeReason: `Error: ${redactSecretsInString(err.message || String(err))}`,
       };
     }
+  }
+
+  /** Combined key-presence and value check; value problems are reported alongside missing keys. */
+  function checkArgs(
+    ep: EvalPrompt,
+    args: Record<string, unknown>,
+  ): { pass: boolean; missing: string[] } {
+    const keyCheck = ep.expectedArgKeys
+      ? checkArgKeys(args, ep.expectedArgKeys)
+      : { pass: true, missing: [] as string[] };
+    const valueCheck = ep.expectedArgValues
+      ? checkArgValues(args, ep.expectedArgValues)
+      : { pass: true, mismatched: [] as string[] };
+
+    return {
+      pass: keyCheck.pass && valueCheck.pass,
+      missing: [...keyCheck.missing, ...valueCheck.mismatched],
+    };
   }
 
   async function runArgValidation(ep: EvalPrompt): Promise<EvalResult> {
@@ -473,23 +609,13 @@ describe("LLM Evaluation Tests", () => {
     const start = Date.now();
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
+      const response = await callEvalLlm(populated);
+      const { selectedTool, args, tokenUsage } = extractToolSelection(response);
 
-      const toolUse = response.content.find((b) => b.type === "tool_use");
-      const selectedTool = toolUse?.type === "tool_use" ? toolUse.name : undefined;
-      const args = (toolUse?.type === "tool_use" ? toolUse.input : {}) as Record<string, unknown>;
-
-      const argCheck = ep.expectedArgKeys
-        ? checkArgKeys(args, ep.expectedArgKeys)
-        : { pass: true, missing: [] as string[] };
+      const argCheck = checkArgs(ep, args);
+      const forbiddenCheck = ep.forbiddenTools
+        ? checkForbiddenToolNotUsed(selectedTool, ep.forbiddenTools)
+        : { pass: true };
 
       return {
         id: ep.id,
@@ -498,14 +624,12 @@ describe("LLM Evaluation Tests", () => {
         prompt: populated,
         expectedTools: ep.expectedTools,
         selectedTool,
-        toolSelectionCorrect: checkToolSelection(selectedTool, ep.expectedTools),
+        toolSelectionCorrect:
+          checkToolSelection(selectedTool, ep.expectedTools) && forbiddenCheck.pass,
         argsCorrect: argCheck.pass,
         missingArgs: argCheck.missing,
         durationMs: Date.now() - start,
-        tokenUsage: {
-          inputTokens: response.usage?.input_tokens ?? 0,
-          outputTokens: response.usage?.output_tokens ?? 0,
-        },
+        tokenUsage,
       };
     } catch (err: any) {
       return errorResult(ep, populated, err, Date.now() - start);
@@ -525,33 +649,19 @@ describe("LLM Evaluation Tests", () => {
     let tokenUsage = { inputTokens: 0, outputTokens: 0 };
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
+      const response = await callEvalLlm(populated);
+      tokenUsage = response.usage;
 
-      tokenUsage = {
-        inputTokens: response.usage?.input_tokens ?? 0,
-        outputTokens: response.usage?.output_tokens ?? 0,
-      };
-
-      const toolUse = response.content.find((b) => b.type === "tool_use");
-      selectedTool = toolUse?.type === "tool_use" ? toolUse.name : undefined;
-      args = (toolUse?.type === "tool_use" ? toolUse.input : {}) as Record<string, unknown>;
+      const extracted = extractToolSelection(response);
+      selectedTool = extracted.selectedTool;
+      args = extracted.args;
     } catch (err: any) {
       return errorResult(ep, populated, err, Date.now() - start);
     }
 
     const toolCorrect = checkToolSelection(selectedTool, ep.expectedTools);
 
-    const argCheck = ep.expectedArgKeys
-      ? checkArgKeys(args, ep.expectedArgKeys)
-      : { pass: true, missing: [] as string[] };
+    const argCheck = checkArgs(ep, args);
 
     let mcpOutput = "";
     let judgeScore;
@@ -566,7 +676,7 @@ describe("LLM Evaluation Tests", () => {
           patternMatch = checkOutputPatterns(mcpOutput, ep.expectedOutputPatterns);
         }
 
-        const judgeResult = await judgeToolOutput(client, config, ep, populated, mcpOutput);
+        const judgeResult = await judgeToolOutput(llm, config, ep, populated, mcpOutput);
         judgeScore = judgeResult.score;
         judgeTokenUsage = judgeResult.tokenUsage;
       }
@@ -582,7 +692,7 @@ describe("LLM Evaluation Tests", () => {
         toolSelectionCorrect: toolCorrect,
         argsCorrect: argCheck.pass,
         missingArgs: argCheck.missing,
-        error: err.message || String(err),
+        error: redactSecretsInString(err.message || String(err)),
         durationMs: Date.now() - start,
         tokenUsage,
       };
@@ -618,21 +728,13 @@ describe("LLM Evaluation Tests", () => {
     const start = Date.now();
 
     try {
-      const response = await client.messages.create({
-        model: config.model,
-        max_tokens: config.maxTokens,
-        temperature: config.temperature,
-        system: SYSTEM_PROMPT,
-        tools: anthropicTools,
-        tool_choice: { type: "auto" },
-        messages: [{ role: "user", content: populated }],
-      });
-
-      const toolUse = response.content.find((b) => b.type === "tool_use");
-      const selectedTool = toolUse?.type === "tool_use" ? toolUse.name : undefined;
-      const args = (toolUse?.type === "tool_use" ? toolUse.input : {}) as Record<string, unknown>;
+      const response = await callEvalLlm(populated);
+      const { selectedTool, args, tokenUsage } = extractToolSelection(response);
 
       const toolCorrect = checkToolSelection(selectedTool, ep.expectedTools);
+      const forbiddenCheck = ep.forbiddenTools
+        ? checkForbiddenToolNotUsed(selectedTool, ep.forbiddenTools)
+        : { pass: true };
 
       return {
         id: ep.id,
@@ -642,12 +744,9 @@ describe("LLM Evaluation Tests", () => {
         expectedTools: ep.expectedTools,
         selectedTool,
         selectedArgs: args,
-        toolSelectionCorrect: toolCorrect,
+        toolSelectionCorrect: toolCorrect && forbiddenCheck.pass,
         durationMs: Date.now() - start,
-        tokenUsage: {
-          inputTokens: response.usage?.input_tokens ?? 0,
-          outputTokens: response.usage?.output_tokens ?? 0,
-        },
+        tokenUsage,
       };
     } catch (err: any) {
       return errorResult(ep, populated, err, Date.now() - start);
@@ -676,6 +775,7 @@ describe("LLM Evaluation Tests", () => {
   }
 
   function errorResult(ep: EvalPrompt, prompt: string, err: any, durationMs: number): EvalResult {
+    const raw = err?.message || String(err);
     return {
       id: ep.id,
       category: ep.category,
@@ -684,7 +784,7 @@ describe("LLM Evaluation Tests", () => {
       expectedTools: ep.expectedTools,
       selectedTool: undefined,
       toolSelectionCorrect: false,
-      error: err.message || String(err),
+      error: redactSecretsInString(raw),
       durationMs,
     };
   }

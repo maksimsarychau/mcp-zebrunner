@@ -36,7 +36,7 @@ describe("Resource Registry Coverage", () => {
   const registeredResources = extractResourceRegistrations(resourceSource);
 
   it("registers the expected number of resources", () => {
-    assert.equal(registeredResources.length, 13, `Expected 13 resources, got ${registeredResources.length}: ${registeredResources.join(", ")}`);
+    assert.equal(registeredResources.length, 15, `Expected 15 resources, got ${registeredResources.length}: ${registeredResources.join(", ")}`);
   });
 
   it("has unique resource names", () => {
@@ -47,6 +47,7 @@ describe("Resource Registry Coverage", () => {
     const expected = [
       "available_projects",
       "report_types",
+      "mcp_routing",
       "project_root_suites",
       "project_automation_states",
       "project_priorities",
@@ -55,6 +56,7 @@ describe("Resource Registry Coverage", () => {
       "output_formats",
       "project_milestones",
       "project_result_statuses",
+      "project_environments",
       "project_configuration_groups",
       "project_fields_layout",
       "project_suite_hierarchy",
@@ -71,7 +73,7 @@ describe("Resource Registry Coverage", () => {
     while ((match = uriRegex.exec(resourceSource)) !== null) {
       uris.push(match[0]);
     }
-    assert.ok(uris.length >= 13, `should have at least 13 zebrunner:// URIs, got ${uris.length}`);
+    assert.ok(uris.length >= 15, `should have at least 15 zebrunner:// URIs, got ${uris.length}`);
     for (const uri of uris) {
       assert.ok(uri.startsWith("zebrunner://"), `URI should use zebrunner:// scheme: ${uri}`);
     }
@@ -165,6 +167,14 @@ describe("Format Reference Resource Content", () => {
     assert.equal(content.format_families.length, 5);
   });
 
+  it("format family tools_count matches server format enums", () => {
+    const byName = Object.fromEntries(content.format_families.map((f: any) => [f.name, f]));
+    assert.equal(byName.data.tools_count, 21);
+    assert.equal(byName.data_simple.tools_count, 5);
+    assert.equal(byName.raw_formatted.tools_count, 9);
+    assert.equal(byName.metadata.tools_count, 2);
+  });
+
   it("each family has required fields", () => {
     for (const family of content.format_families) {
       assert.ok(family.name, "family missing name");
@@ -174,6 +184,11 @@ describe("Format Reference Resource Content", () => {
       assert.ok(family.default, `${family.name} missing default`);
     }
   });
+
+  it("data family documents MCP_MAX_RESULTS env flag", () => {
+    const data = content.format_families.find((f: { name: string }) => f.name === "data");
+    assert.ok(data?.env_flags?.MCP_MAX_RESULTS?.includes("max_results"));
+  });
 });
 
 // ── Resource Catalog API ─────────────────────────────────────────────────────
@@ -181,8 +196,8 @@ describe("Format Reference Resource Content", () => {
 describe("getResourcesCatalog()", () => {
   const catalog = getResourcesCatalog();
 
-  it("returns exactly 13 resources matching registered count", () => {
-    assert.equal(catalog.length, 13);
+  it("returns exactly 15 resources matching registered count", () => {
+    assert.equal(catalog.length, 15);
   });
 
   it("every entry has required fields", () => {
@@ -207,11 +222,11 @@ describe("getResourcesCatalog()", () => {
     assert.equal(new Set(names).size, names.length, "catalog names should be unique");
   });
 
-  it("includes 5 static and 8 template resources", () => {
+  it("includes 6 static and 9 template resources", () => {
     const statics = catalog.filter(r => r.type === "static");
     const templates = catalog.filter(r => r.type === "template");
-    assert.equal(statics.length, 5, `expected 5 static, got ${statics.length}`);
-    assert.equal(templates.length, 8, `expected 8 template, got ${templates.length}`);
+    assert.equal(statics.length, 6, `expected 6 static, got ${statics.length}`);
+    assert.equal(templates.length, 9, `expected 9 template, got ${templates.length}`);
   });
 
   it("all URIs use zebrunner:// scheme", () => {

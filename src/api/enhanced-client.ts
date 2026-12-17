@@ -10,6 +10,11 @@ import {
   ZebrunnerNotFoundError,
   ZebrunnerRateLimitError
 } from "../types/api.js";
+import { fetchAllTestCasePages } from "../utils/test-case-pagination.js";
+import {
+  collectZebrunnerRootSuiteIds,
+  fetchTestCasesForSuiteIdsBatched,
+} from "../utils/suite-scope-filter.js";
 import {
   ZebrunnerTestCase,
   ZebrunnerShortTestCase,
@@ -23,9 +28,18 @@ import {
   ZebrunnerTestSuiteSchema,
   ZebrunnerTestExecutionItemSchema,
   ZebrunnerTestRunSchema,
-  ZebrunnerTestResultResponseSchema
+  ZebrunnerTestResultResponseSchema,
+  FileMetadataResourceSchema,
+  type FileMetadata
 } from "../types/core.js";
 import { sanitizeRqlString } from "../utils/security.js";
+import { ArtifactTooLargeError, isValidUuid } from "../utils/artifacts.js";
+
+const MAX_FILE_METADATA_CACHE_ENTRIES = 500;
+
+/** Wrong or deleted file uuids (404) and auth failures are not transient: do not retry them. */
+const isFileLookupFatal = (error: unknown): boolean =>
+  error instanceof ZebrunnerAuthError || error instanceof ZebrunnerNotFoundError;
 
 /**
  * Enhanced Zebrunner API Client with improved error handling
@@ -48,6 +62,7 @@ export class EnhancedZebrunnerClient {
   private suitesCache: Map<string, { suites: ZebrunnerTestSuite[], timestamp: number }> = new Map();
   private automationStatesCache: Map<string, { states: { id: number; name: string }[], timestamp: number }> = new Map();
   private prioritiesCache: Map<string, { priorities: { id: number; name: string }[], timestamp: number }> = new Map();
+  private fileMetadataCache: Map<string, { metadata: FileMetadata; timestamp: number }> = new Map();
   private endpointHealth: Map<string, boolean> = new Map();
   private lastHealthCheck: Date | null = null;
   private externalAutomationStatesResolver?: AutomationStatesResolver;
@@ -309,13 +324,14 @@ export class EnhancedZebrunnerClient {
 
   private async retryRequest<T>(
     requestFn: () => Promise<T>,
-    attempts: number = this.config.retryAttempts || 3
+    attempts: number = this.config.retryAttempts || 3,
+    isFatal: (error: unknown) => boolean = (error) => error instanceof ZebrunnerAuthError,
   ): Promise<T> {
     for (let i = 0; i < attempts; i++) {
       try {
         return await requestFn();
       } catch (error) {
-        if (i === attempts - 1 || error instanceof ZebrunnerAuthError) {
+        if (i === attempts - 1 || isFatal(error)) {
           throw error;
         }
         
@@ -354,7 +370,7 @@ export class EnhancedZebrunnerClient {
     try {
       // Try a minimal request to test-suites endpoint which should work with valid auth
       const response = await this.http.get('/test-suites', {
-        params: { projectKey, size: 1 }, // Use configured project
+        params: { projectKey, maxPageSize: 1 }, // Use configured project (API param is maxPageSize, not size)
         timeout: this.config.timeout || 60000
       });
       
@@ -493,9 +509,9 @@ export class EnhancedZebrunnerClient {
   }
 
   /**
-   * Finds a single test suite by ID using the List Test Suites endpoint + cache.
-   * The Public API v1 has no GET /test-suites/{id} — this method fetches all suites
-   * for the project and filters locally.
+   * Gets a single test suite by ID via GET /test-suites/{id} (Public API v1).
+   * Falls back to the List Test Suites endpoint + cache when the direct call fails
+   * for a reason other than authentication, so older workspaces keep working.
    */
   async getTestSuite(projectKey: string, suiteId: number): Promise<ZebrunnerTestSuite> {
     if (!projectKey) {
@@ -503,6 +519,17 @@ export class EnhancedZebrunnerClient {
     }
     if (!suiteId || suiteId <= 0) {
       throw new ZebrunnerApiError('Valid suite ID is required');
+    }
+
+    try {
+      const response = await this.http.get(`/test-suites/${suiteId}`, { params: { projectKey } });
+      const data = response.data?.data || response.data;
+      return ZebrunnerTestSuiteSchema.parse(data);
+    } catch (error) {
+      if (error instanceof ZebrunnerAuthError) throw error;
+      if (this.config.debug) {
+        console.error(`[API] Direct GET /test-suites/${suiteId} failed, falling back to list+cache`);
+      }
     }
 
     const allSuites = await this.getAllSuitesWithCache(projectKey);
@@ -513,6 +540,154 @@ export class EnhancedZebrunnerClient {
     }
 
     return suite;
+  }
+
+  // ───────────────────────── Files (Public API v1) ─────────────────────────
+
+  /**
+   * GET /files/{uuid}/metadata — name, type, size and content type without downloading bytes.
+   * Results are cached in-process (file metadata is immutable once uploaded).
+   */
+  async getFileMetadata(uuid: string): Promise<FileMetadata> {
+    if (!isValidUuid(uuid)) {
+      throw new ZebrunnerApiError(`Invalid file uuid: '${uuid}'`);
+    }
+    const key = uuid.toLowerCase();
+    const hit = this.touchFileMetadata(key);
+    if (hit) return hit;
+
+    return this.retryRequest(async () => {
+      const response = await this.http.get(`/files/${key}/metadata`);
+      const data = response.data?.data || response.data;
+      const metadata = FileMetadataResourceSchema.parse(data);
+      this.fileMetadataCache.set(key, { metadata, timestamp: Date.now() });
+      this.evictFileMetadataCache();
+      return metadata;
+    }, undefined, isFileLookupFatal);
+  }
+
+  /**
+   * GET /files/-/metadata?uuid=...&uuid=... — up to 100 uuids per request (chunked automatically).
+   * Unknown uuids are silently dropped by the API; callers should treat missing entries as "not found".
+   */
+  async getBulkFileMetadata(uuids: string[]): Promise<FileMetadata[]> {
+    const unique = Array.from(new Set(uuids.filter(isValidUuid).map((u) => u.toLowerCase())));
+    const result: FileMetadata[] = [];
+    const missing: string[] = [];
+
+    for (const u of unique) {
+      const hit = this.touchFileMetadata(u);
+      if (hit) {
+        result.push(hit);
+      } else {
+        missing.push(u);
+      }
+    }
+
+    for (let i = 0; i < missing.length; i += 100) {
+      const chunk = missing.slice(i, i + 100);
+      const query = chunk.map((u) => `uuid=${encodeURIComponent(u)}`).join("&");
+      const items = await this.retryRequest(async () => {
+        const response = await this.http.get(`/files/-/metadata?${query}`);
+        const body = response.data;
+        const list: unknown[] = Array.isArray(body?.items) ? body.items : Array.isArray(body?.data?.items) ? body.data.items : [];
+        return list.map((item) => FileMetadataResourceSchema.parse(item));
+      }, undefined, isFileLookupFatal);
+      for (const metadata of items) {
+        this.fileMetadataCache.set(metadata.uuid.toLowerCase(), { metadata, timestamp: Date.now() });
+        result.push(metadata);
+      }
+      this.evictFileMetadataCache();
+    }
+    return result;
+  }
+
+  /**
+   * GET /files/{uuid} — raw bytes. Enforces `maxBytes` BEFORE downloading (using metadata size)
+   * and again at the transport level. Never logs or returns credentials.
+   */
+  async downloadFileContent(
+    uuid: string,
+    options: { maxBytes: number; purpose?: "return" | "save" }
+  ): Promise<{ buffer: Buffer; metadata: FileMetadata | null; contentType: string | undefined; fileName: string | undefined }> {
+    if (!isValidUuid(uuid)) {
+      throw new ZebrunnerApiError(`Invalid file uuid: '${uuid}'`);
+    }
+    const key = uuid.toLowerCase();
+    const purpose = options.purpose ?? "return";
+
+    // Metadata first: gives size for the pre-check, content type and original name.
+    let metadata: FileMetadata | null = null;
+    try {
+      metadata = await this.getFileMetadata(key);
+    } catch (error) {
+      if (error instanceof ZebrunnerAuthError || error instanceof ZebrunnerNotFoundError) throw error;
+      // Metadata is a nicety; the transport-level limit below still applies.
+    }
+    if (metadata?.sizeInBytes != null && metadata.sizeInBytes > options.maxBytes) {
+      throw new ArtifactTooLargeError(metadata.sizeInBytes, options.maxBytes, purpose);
+    }
+
+    const outcome = await this.retryRequest(async () => {
+      try {
+        return {
+          tooLarge: false as const,
+          response: await this.http.get(`/files/${key}`, {
+            responseType: "arraybuffer",
+            maxContentLength: options.maxBytes,
+            maxBodyLength: options.maxBytes,
+            headers: { Accept: "*/*" },
+            transformResponse: [(data) => data],
+          }),
+        };
+      } catch (error) {
+        // Transport-level limit hit: do not retry, report as "too large".
+        if (error instanceof Error && /maxContentLength/i.test(error.message)) {
+          return { tooLarge: true as const, response: undefined };
+        }
+        throw error;
+      }
+    }, undefined, isFileLookupFatal);
+    if (outcome.tooLarge || !outcome.response) {
+      throw new ArtifactTooLargeError(options.maxBytes + 1, options.maxBytes, purpose);
+    }
+    const response = outcome.response;
+
+    const buffer = Buffer.from(response.data as ArrayBuffer);
+    if (buffer.length > options.maxBytes) {
+      throw new ArtifactTooLargeError(buffer.length, options.maxBytes, purpose);
+    }
+
+    const headerType = response.headers?.["content-type"];
+    const disposition = String(response.headers?.["content-disposition"] ?? "");
+    const nameMatch = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+    return {
+      buffer,
+      metadata,
+      contentType: metadata?.contentType ?? (typeof headerType === "string" ? headerType.split(";")[0].trim() : undefined),
+      fileName: metadata?.name ?? (nameMatch ? decodeURIComponent(nameMatch[1]) : undefined),
+    };
+  }
+
+  /**
+   * Cache hit: move the entry to the most-recently-used position. Map keeps insertion order,
+   * so delete + re-insert makes evictFileMetadataCache() drop the least recently used entry.
+   */
+  private touchFileMetadata(key: string): FileMetadata | undefined {
+    const cached = this.fileMetadataCache.get(key);
+    if (!cached) return undefined;
+    this.fileMetadataCache.delete(key);
+    cached.timestamp = Date.now();
+    this.fileMetadataCache.set(key, cached);
+    return cached.metadata;
+  }
+
+  private evictFileMetadataCache(): void {
+    while (this.fileMetadataCache.size > MAX_FILE_METADATA_CACHE_ENTRIES) {
+      const oldest = this.fileMetadataCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.fileMetadataCache.delete(oldest);
+    }
   }
 
   async getTestCaseById(
@@ -1046,12 +1221,16 @@ export class EnhancedZebrunnerClient {
       filters.push(`draft = false`);
     }
 
-    // Custom filter (if provided, it takes precedence)
+    const base = filters.join(' AND ');
+
     if (options.filter) {
-      return options.filter;
+      if (!base) {
+        return options.filter;
+      }
+      return `(${options.filter}) AND (${base})`;
     }
 
-    return filters.join(' AND ');
+    return base;
   }
 
   /**
@@ -1144,14 +1323,6 @@ export class EnhancedZebrunnerClient {
         params.filter = rqlFilter;
         if (this.config.debug) {
           console.error(`🔍 Using RQL filter: ${rqlFilter}`);
-        }
-      }
-      
-      // Also support direct filter parameter (overrides RQL filter)
-      if (options.filter) {
-        params.filter = options.filter;
-        if (this.config.debug) {
-          console.error(`🔍 Using direct filter: ${options.filter}`);
         }
       }
 
@@ -1424,6 +1595,19 @@ export class EnhancedZebrunnerClient {
   }
 
   /**
+   * List Environments for a project (Public API — used on Test Runs).
+   */
+  async listEnvironments(options: { projectKey: string }) {
+    const { EnvironmentsResponseSchema } = await import("../types/core.js");
+
+    return this.retryRequest(async () => {
+      const params = { projectKey: options.projectKey };
+      const response = await this.http.get("/environments", { params });
+      return EnvironmentsResponseSchema.parse(response.data);
+    });
+  }
+
+  /**
    * Get all test cases for a root suite by filtering on all child suite IDs
    * Uses the filter approach but splits into smaller batches to avoid API limitations
    */
@@ -1432,113 +1616,44 @@ export class EnhancedZebrunnerClient {
     rootSuiteId: number,
     allSuites: any[]
   ): Promise<ZebrunnerShortTestCase[]> {
-    // Find all child suites (including the root suite itself if it has direct test cases)
-    const childSuiteIds: number[] = [];
-    
-    // Find all suites that have this root suite as their root (after hierarchy processing)
-    for (const suite of allSuites) {
-      if (suite.rootSuiteId === rootSuiteId) {
-        childSuiteIds.push(suite.id);
-      }
-    }
-    
+    const childSuiteIds = collectZebrunnerRootSuiteIds(allSuites, rootSuiteId);
+
     if (this.config.debug) {
-      console.error(`🔍 [getTestCasesByRootSuiteWithFilter] Root suite ${rootSuiteId} has ${childSuiteIds.length} child suites: [${childSuiteIds.join(', ')}]`);
+      console.error(
+        `🔍 [getTestCasesByRootSuiteWithFilter] Root suite ${rootSuiteId} has ${childSuiteIds.length} suite id(s)`,
+      );
     }
-    
-    // Split child suite IDs into smaller batches to avoid API limitations
-    const batchSize = 10; // Smaller batches to ensure API compatibility
-    const allTestCases: ZebrunnerShortTestCase[] = [];
-    const seenIds = new Set<number>(); // Global deduplication across batches
-    
-    for (let i = 0; i < childSuiteIds.length; i += batchSize) {
-      const batch = childSuiteIds.slice(i, i + batchSize);
-      const filter = `testSuite.id IN [${batch.join(',')}]`;
-      
-      if (this.config.debug) {
-        console.error(`🔍 [getTestCasesByRootSuiteWithFilter] Batch ${Math.floor(i/batchSize) + 1}: ${filter}`);
-      }
-      
-      try {
-        const batchResults = await this.getAllTestCases(projectKey, { filter });
-        
-        // Deduplicate across batches
-        const newItems = batchResults.filter(item => {
-          if (seenIds.has(item.id)) {
-            return false;
-          }
-          seenIds.add(item.id);
-          return true;
-        });
-        
-        allTestCases.push(...newItems);
-        
-        if (this.config.debug) {
-          console.error(`🔍 [getTestCasesByRootSuiteWithFilter] Batch ${Math.floor(i/batchSize) + 1}: ${batchResults.length} items, ${newItems.length} new (total: ${allTestCases.length})`);
-        }
-        
-        // Small delay between batches to avoid rate limiting
-        if (i + batchSize < childSuiteIds.length) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-      } catch (error) {
-        throw new Error(
-          `[getTestCasesByRootSuiteWithFilter] Batch ${Math.floor(i/batchSize) + 1} failed: ${(error as Error).message}`
-        );
-      }
+
+    try {
+      return await fetchTestCasesForSuiteIdsBatched(childSuiteIds, {
+        fetchWithFilter: (filter) => this.getAllTestCases(projectKey, { filter }),
+      });
+    } catch (error) {
+      throw new Error(`[getTestCasesByRootSuiteWithFilter] ${(error as Error).message}`);
     }
-    
-    return allTestCases;
   }
 
   /**
    * Get all test cases with filter support using working pagination
    */
   async getAllTestCases(projectKey: string, options: any = {}): Promise<ZebrunnerShortTestCase[]> {
-    const allItems: ZebrunnerShortTestCase[] = [];
-    const seenIds = new Set<number>(); // Track seen IDs to avoid duplicates
-    let page = 0;
-    let hasMore = true;
+    const pageSize = Math.min(this.config.maxPageSize || 100, 100);
+    const result = await fetchAllTestCasePages({
+      pageSize,
+      maxPages: 100,
+      dedupeById: true,
+      debugLog: this.config.debug
+        ? (message, data) => console.error(`📄 [getAllTestCases] ${message}`, data ?? '')
+        : undefined,
+      fetchPage: (pageToken, size) =>
+        this.getTestCases(projectKey, { ...options, pageToken, size }),
+    });
 
-    while (hasMore) {
-      const response = await this.getTestCases(projectKey, { 
-        ...options, 
-        page, 
-        size: this.config.maxPageSize || 100
-      });
-      
-      // Filter out duplicates and add only new items
-      const newItems = response.items.filter((item: any) => {
-        if (seenIds.has(item.id)) {
-          return false; // Skip duplicates
-        }
-        seenIds.add(item.id);
-        return true;
-      });
-      
-      allItems.push(...newItems);
-      
-      // Stop if response is empty OR there's no _meta section OR no nextPageToken in _meta
-      // OR if we got no new items (all were duplicates)
-      hasMore = response.items.length > 0 && 
-                !!response._meta && 
-                !!response._meta.nextPageToken &&
-                newItems.length > 0;
-      page++;
-
-      if (this.config.debug) {
-        console.error(`📄 [getAllTestCases] Page ${page}: ${response.items.length} items, ${newItems.length} new (total: ${allItems.length})`);
-        console.error(`📄 [getAllTestCases] _meta exists: ${!!response._meta}, nextPageToken: ${response._meta?.nextPageToken ? 'Available' : 'None'} - hasMore: ${hasMore}`);
-      }
-
-      // Safety check to prevent infinite loops
-      if (page > 100) {
-        console.error('⚠️ [getAllTestCases] Stopped after 100 pages to prevent infinite loop');
-        break;
-      }
+    if (result.hasMorePages && this.config.debug) {
+      console.error(`⚠️ [getAllTestCases] Stopped after ${result.pagesTraversed} pages (${result.stoppedReason})`);
     }
 
-    return allItems;
+    return result.items;
   }
 
 

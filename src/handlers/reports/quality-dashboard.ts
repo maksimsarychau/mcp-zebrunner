@@ -6,6 +6,7 @@
  * Supports 6 configurable sections: pass_rate, runtime, coverage, bugs, milestones, flaky.
  */
 
+import { resolveReportWidgetPeriodInput } from "../../utils/widget-period.js";
 import {
   type ReportContext,
   type ReportInput,
@@ -22,12 +23,18 @@ import {
   DEFAULT_TARGETS,
   COLORS,
 } from "./types.js";
+import {
+  formatPassRateSummaryLine,
+  formatPassRateTableRow,
+  hasPassRateMetrics,
+} from "./pass-rate-display.js";
 import { generatePngChart, type ChartConfig } from "../../utils/chart-generator.js";
 import {
   generateDashboardHtml,
   type DashboardData,
   type DashboardSection,
 } from "../../utils/dashboard-template.js";
+import { writeReportArtifacts } from "./artifact-writer.js";
 
 interface ProjectDashboardData {
   passRate?: PassRateData;
@@ -49,8 +56,11 @@ export async function generateQualityDashboardReport(
     top_bugs_limit = 10,
     sections = ALL_DASHBOARD_SECTIONS,
     targets,
+    inline = true,
+    output_dir,
   } = input;
 
+  const widgetPeriodInput = resolveReportWidgetPeriodInput(input as unknown as Record<string, unknown>);
   const mergedTargets: PassRateTargets = { ...DEFAULT_TARGETS, ...(targets ?? {}) };
   const enabledSections = new Set(sections);
   const periodDays = ctx.periodToDays(period);
@@ -59,7 +69,7 @@ export async function generateQualityDashboardReport(
 
   const allResults = await Promise.all(
     projectContexts.map(pCtx =>
-      fetchProjectData(ctx, pCtx, period, periodDays, milestone, top_bugs_limit, enabledSections),
+      fetchProjectData(ctx, pCtx, period, periodDays, milestone, top_bugs_limit, enabledSections, widgetPeriodInput),
     ),
   );
 
@@ -118,25 +128,39 @@ export async function generateQualityDashboardReport(
     text: buildMarkdownSummary(dashboardData, allData, mergedTargets, ctx),
   });
 
+  const pngBuffers: Buffer[] = [];
   for (const section of dashboardSections) {
     if (section.chartType === 'table') continue;
     try {
       const chartConfig = sectionToChartConfig(section);
       const pngBuffer = await generatePngChart(chartConfig);
-      contentBlocks.push({
-        type: "image" as const,
-        data: pngBuffer.toString('base64'),
-        mimeType: "image/png",
-      });
+      if (inline) {
+        contentBlocks.push({
+          type: "image" as const,
+          data: pngBuffer.toString('base64'),
+          mimeType: "image/png",
+        });
+      } else {
+        pngBuffers.push(pngBuffer);
+      }
     } catch {
       // PNG generation failed — markdown text is still there
     }
   }
 
-  contentBlocks.push({
-    type: "text" as const,
-    text: `\n\n---\n\n[HTML_DASHBOARD]\nThe self-contained HTML dashboard is attached below. Save it as a .html file and open in a browser for interactive charts.\n\n\`\`\`html\n${htmlDashboard}\n\`\`\``,
-  });
+  if (inline) {
+    contentBlocks.push({
+      type: "text" as const,
+      text: `\n\n---\n\n[HTML_DASHBOARD]\nThe self-contained HTML dashboard is attached below. Save it as a .html file and open in a browser for interactive charts.\n\n\`\`\`html\n${htmlDashboard}\n\`\`\``,
+    });
+  } else {
+    const written = writeReportArtifacts('quality-dashboard', htmlDashboard, pngBuffers, period, output_dir);
+    const chartLines = written.chartPaths.map(p => `- Chart: ${p}`).join('\n');
+    contentBlocks.push({
+      type: "text" as const,
+      text: `### Report artifacts (inline=false)\n\n- HTML: ${written.htmlPath}\n${chartLines || '- (no chart PNGs generated)'}\n\nOpen the HTML file in a browser for interactive charts.`,
+    });
+  }
 
   return { content: contentBlocks };
 }
@@ -156,13 +180,14 @@ async function fetchProjectData(
   milestone: string | undefined,
   bugsLimit: number,
   sections: Set<string>,
+  widgetPeriodInput?: ReturnType<typeof resolveReportWidgetPeriodInput>,
 ): Promise<ProjectDataResult> {
   const fetchers: Promise<any>[] = [];
   const keys: string[] = [];
 
   if (sections.has('pass_rate')) {
     keys.push('passRate');
-    fetchers.push(ctx.fetchPassRate(pCtx, period, milestone));
+    fetchers.push(ctx.fetchPassRate(pCtx, period, milestone, widgetPeriodInput));
   }
   if (sections.has('runtime')) {
     keys.push('runtime');
@@ -174,7 +199,7 @@ async function fetchProjectData(
   }
   if (sections.has('bugs')) {
     keys.push('bugs');
-    fetchers.push(ctx.fetchBugs(pCtx, period, bugsLimit, milestone));
+    fetchers.push(ctx.fetchBugs(pCtx, period, bugsLimit, milestone, widgetPeriodInput));
   }
   if (sections.has('milestones')) {
     keys.push('milestones');
@@ -204,19 +229,19 @@ async function fetchProjectData(
 // ── Section Builders ────────────────────────────────────────────────────
 
 function buildPassRateSection(data: PassRateData[], targets: PassRateTargets): DashboardSection {
-  const labels = data.map(d => d.project);
+  const chartData = data.filter(hasPassRateMetrics);
+  const labels = chartData.map(d => d.project);
   const datasets = [
-    { label: 'Passed', data: data.map(d => d.passed), backgroundColor: COLORS.passed },
-    { label: 'Failed', data: data.map(d => d.failed), backgroundColor: COLORS.failed },
-    { label: 'Skipped', data: data.map(d => d.skipped), backgroundColor: COLORS.skipped },
-    { label: 'Known Issue', data: data.map(d => d.knownIssue), backgroundColor: COLORS.knownIssue },
-    { label: 'Aborted', data: data.map(d => d.aborted), backgroundColor: COLORS.aborted },
+    { label: 'Passed', data: chartData.map(d => d.passed), backgroundColor: COLORS.passed },
+    { label: 'Failed', data: chartData.map(d => d.failed), backgroundColor: COLORS.failed },
+    { label: 'Skipped', data: chartData.map(d => d.skipped), backgroundColor: COLORS.skipped },
+    { label: 'Known Issue', data: chartData.map(d => d.knownIssue), backgroundColor: COLORS.knownIssue },
+    { label: 'Aborted', data: chartData.map(d => d.aborted), backgroundColor: COLORS.aborted },
   ].filter(ds => ds.data.some(v => v > 0));
 
   const summaryParts = data.map(d => {
     const target = targets[d.project.toLowerCase()] ?? targets[d.project] ?? 90;
-    const icon = d.passRate >= target ? '✅' : '⚠️';
-    return `${d.project}: ${d.passRate}% ${icon} (target: ${target}%) | excl. known: ${d.passRateExclKnown}%`;
+    return formatPassRateSummaryLine(d, target);
   });
 
   return {
@@ -411,12 +436,19 @@ function buildMarkdownSummary(
   const prData = allData.map(d => d.passRate).filter(Boolean) as PassRateData[];
   if (prData.length > 0) {
     lines.push('## Pass Rate Overview');
+    for (const pr of prData) {
+      if (pr.milestoneNote) {
+        lines.push(`> ⚠️ **${pr.project}:** ${pr.milestoneNote}`);
+      }
+    }
+    if (prData.some(pr => pr.milestoneNote)) {
+      lines.push('');
+    }
     lines.push('| Project | Total | Passed | Failed | Known Issue | Skipped | Pass Rate | excl. Known | Target | Status |');
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const pr of prData) {
       const target = targets[pr.project.toLowerCase()] ?? targets[pr.project] ?? 90;
-      const icon = pr.passRate >= target ? '✅' : '⚠️';
-      lines.push(`| ${pr.project} | ${pr.total} | ${pr.passed} | ${pr.failed} | ${pr.knownIssue} | ${pr.skipped} | ${pr.passRate}% | ${pr.passRateExclKnown}% | ${target}% | ${icon} |`);
+      lines.push(formatPassRateTableRow(pr, target));
     }
     lines.push('');
   }

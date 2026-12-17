@@ -3,10 +3,11 @@
 # Zebrunner MCP Server - Multi-stage Docker Build
 # ══════════════════════════════════════════════════════════════════════════════
 # Supports: stdio transport (default), video/image analysis (ffmpeg, sharp, tesseract)
-# Usage: docker build -t msarychau/mcp-zebrunner:latest .
+# Usage (multi-arch publish): npm run docker:build:multiarch
+# Usage (local single-arch): docker build -t msarychau/mcp-zebrunner:latest .
 # ══════════════════════════════════════════════════════════════════════════════
 
-ARG NODE_VERSION=20
+ARG NODE_VERSION=22
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Stage 1: Builder - Compile TypeScript and install dependencies
@@ -35,6 +36,11 @@ COPY tsconfig.json ./
 COPY src/ ./src/
 COPY .integrity-signatur[e] ./
 
+# Inputs for npm run generate:tool-intel-bundle (part of npm run build)
+COPY scripts/generate-tool-intel-bundle.ts ./scripts/
+COPY tools.json TOOLS_CATALOG.md ./
+COPY docs/AI_MCP_BENEFITS.md ./docs/
+
 # Build TypeScript to JavaScript
 RUN npm run build
 
@@ -47,8 +53,10 @@ RUN npm prune --production
 FROM node:${NODE_VERSION}-alpine AS production
 
 # Labels for Docker Hub and container identification
+ARG APP_VERSION=9.3.2
 LABEL org.opencontainers.image.title="Zebrunner MCP Server"
 LABEL org.opencontainers.image.description="MCP server for Zebrunner TCM - test cases, suites, coverage analysis, launchers, and reporting"
+LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.vendor="Maksim Sarychau"
 LABEL org.opencontainers.image.url="https://github.com/maksimsarychau/mcp-zebrunner"
 LABEL org.opencontainers.image.source="https://github.com/maksimsarychau/mcp-zebrunner"
@@ -97,6 +105,9 @@ COPY --chown=mcpuser:mcpuser mcp-zebrunner-rules.md* ./
 
 # Create directories for optional config mounts and token store
 RUN mkdir -p /config /data && chown mcpuser:mcpuser /config /data
+
+# Copy default instance config (can be overridden via volume mount or env var)
+COPY --chown=mcpuser:mcpuser zebrunner-config.json /config/zebrunner-config.json
 
 # Switch to non-root user
 USER mcpuser

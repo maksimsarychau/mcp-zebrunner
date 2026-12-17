@@ -7,12 +7,74 @@ import { VideoAnalyzer } from "../utils/video-analysis/analyzer.js";
 import type { TestEffectiveDuration, TestSessionBreakdown, SessionResolutionStrategy, TestSessionResponse } from "../types/reporting.js";
 import { buildChartResponse, type ChartConfig } from "../utils/chart-generator.js";
 import { getConfig } from "../utils/config-loader.js";
+import { extractJobSummary } from "../utils/launch-job-build.js";
+import { ArtifactToolHandlers, saveToArtifactLocation } from "./artifact-tools.js";
+import { steeringHint } from "../helpers/steering.js";
+import { ArtifactPathError, MAX_RETURN_BYTES_CAP, extractFileUuid, isImageContentType, safeFileName, compactArtifactSummary, type CompactArtifactSummary } from "../utils/artifacts.js";
+import { DISK_WRITES_DISABLED_MESSAGE, diskWritesAllowed } from "../utils/secure-temp.js";
+import {
+  EvidenceBudget,
+  getEvidenceMaxFiles,
+  diffArtifactNames,
+  diffSignals,
+  loadArtifactEvidence,
+  refineClassification,
+  renderEvidenceJira,
+  renderEvidenceMarkdown,
+  signalSummary,
+  type ArtifactEvidence,
+} from "../utils/artifact-evidence.js";
+
+/** Arguments of analyzeTestFailureById (also used internally by launch-level analysis). */
+export interface AnalyzeTestFailureArgs {
+  testId: number;
+  testRunId: number;
+  projectKey?: string;
+  projectId?: number;
+  includeScreenshots?: boolean;
+  includeLogs?: boolean;
+  includeArtifacts?: boolean;
+  includePageSource?: boolean;
+  includeVideo?: boolean;
+  analyzeSimilarFailures?: boolean;
+  analyzeScreenshotsWithAI?: boolean;
+  screenshotAnalysisType?: 'basic' | 'detailed';
+  format?: 'detailed' | 'summary' | 'jira';
+  compareWithLastPassed?: {
+    enabled: boolean;
+    includeLogs?: boolean;
+    includeScreenshots?: boolean;
+    includeVideo?: boolean;
+    includeEnvironment?: boolean;
+    includeDuration?: boolean;
+  };
+  jira_base_url?: string;
+  /** Mask emails and password-node values in text derived from the page source (default: false). */
+  redactPageSource?: boolean;
+  /** Internal: shared download budget for bulk analyses. */
+  evidenceBudget?: EvidenceBudget;
+  /** Internal: bulk callers set this to keep per-test output compact (no "no artifacts" line). */
+  suppressNoArtifactsLine?: boolean;
+}
+import {
+  getLaunchDetailedStatusCounts,
+  getTestRunDetailedStatusCounts,
+} from "../utils/launch-status-counts.js";
 
 /**
  * MCP Tool handlers for Zebrunner Reporting API
  */
 export class ZebrunnerReportingToolHandlers {
   private videoAnalyzer: VideoAnalyzer | null = null;
+  private _artifactHandlers: ArtifactToolHandlers | null = null;
+
+  /** Artifact read-only helpers (list / metadata / download) bound to this handler's clients. */
+  get artifactHandlers(): ArtifactToolHandlers {
+    if (!this._artifactHandlers) {
+      this._artifactHandlers = new ArtifactToolHandlers(this.reportingClient, this.tcmClient);
+    }
+    return this._artifactHandlers;
+  }
 
   constructor(
     private reportingClient: ZebrunnerReportingClient,
@@ -33,7 +95,10 @@ export class ZebrunnerReportingToolHandlers {
       projectId, 
       launchId, 
       includeLaunchDetails, 
-      includeTestSessions, 
+      includeTestSessions,
+      includeJobParameters,
+      includeDetailedStatuses,
+      compactArtifacts,
       format 
     } = input;
 
@@ -67,6 +132,15 @@ export class ZebrunnerReportingToolHandlers {
         try {
           const launchDetails = await this.reportingClient.getLaunch(launchId, resolvedProjectId!);
           results.launch = launchDetails;
+          if (compactArtifacts) {
+            results.launchArtifactsSummary = compactArtifactSummary((launchDetails as any).artifacts);
+          }
+          if (includeDetailedStatuses) {
+            results.launchDetailedStatuses = getLaunchDetailedStatusCounts(
+              launchDetails,
+              `launch ${launchId}`
+            );
+          }
         } catch (error: any) {
           results.launchError = `Failed to fetch launch details: ${error.message}`;
         }
@@ -112,6 +186,23 @@ export class ZebrunnerReportingToolHandlers {
               });
 
               results.testRunsSummary = summary;
+              if (compactArtifacts) {
+                const withArtifacts = testRuns.items
+                  .map((t: any) => ({ testId: t.id, ...compactArtifactSummary(t.artifacts, 5) }))
+                  .filter((t: any) => t.count > 0);
+                results.testArtifactsSummary = {
+                  testsWithArtifacts: withArtifacts.length,
+                  totalArtifacts: withArtifacts.reduce((n: number, t: any) => n + t.count, 0),
+                  tests: withArtifacts.slice(0, 50),
+                  hint: 'Use adv_list_test_artifacts for uuids/links and adv_download_artifact to read a file.',
+                };
+              }
+              if (includeDetailedStatuses) {
+                results.testRunsDetailedStatuses = getTestRunDetailedStatusCounts(
+                  testRuns.items,
+                  "allLaunchTests"
+                );
+              }
             }
           } catch (testRunError) {
             // Fallback to test sessions if test runs endpoint doesn't work
@@ -149,6 +240,16 @@ export class ZebrunnerReportingToolHandlers {
           }
         } catch (error: any) {
           results.testSessionsError = `Failed to fetch test data: ${error.message}`;
+        }
+      }
+
+      if (includeJobParameters) {
+        try {
+          const jobParameters = await this.reportingClient.getLaunchJobParameters(launchId, resolvedProjectId!);
+          results.jobParameters = jobParameters;
+          results.jobSummary = extractJobSummary(jobParameters.items);
+        } catch (error: any) {
+          results.jobParametersError = `Failed to fetch job parameters: ${error.message}`;
         }
       }
 
@@ -191,10 +292,13 @@ export class ZebrunnerReportingToolHandlers {
     summaryOnly?: boolean;
     includeLabels?: boolean;
     includeTestCases?: boolean;
+    /** Opt-in: add a compact artifact summary (count + names) to each test. */
+    includeArtifacts?: boolean;
     format?: 'dto' | 'json' | 'string';
     session_resolution?: SessionResolutionStrategy;
     jira_base_url?: string;
     count_only?: boolean;
+    includeDetailedStatuses?: boolean;
     chart?: 'none' | 'png' | 'html' | 'text';
     chart_type?: 'auto' | 'pie' | 'bar' | 'stacked_bar' | 'horizontal_bar' | 'line';
   }) {
@@ -210,10 +314,12 @@ export class ZebrunnerReportingToolHandlers {
       summaryOnly = false,
       includeLabels = false,
       includeTestCases = false,
+      includeArtifacts = false,
       format = 'json',
       session_resolution = 'auto',
       jira_base_url,
       count_only = false,
+      includeDetailedStatuses = false,
       chart = 'none',
       chart_type = 'auto' as const,
     } = input;
@@ -235,6 +341,12 @@ export class ZebrunnerReportingToolHandlers {
       const launchUrl = `${baseUrl}/projects/${resolvedProjectKey}/automation-launches/${launchId}`;
       
       const testRuns = await this.reportingClient.getAllTestRuns(launchId, resolvedProjectId!);
+      const detailedStatusScope =
+        (statusFilter?.length ?? 0) > 0 ||
+        minStability !== undefined ||
+        maxStability !== undefined
+          ? "filteredTests" as const
+          : "allLaunchTests" as const;
 
       if (chart && chart !== 'none') {
         const allItems = testRuns.items || [];
@@ -273,7 +385,11 @@ export class ZebrunnerReportingToolHandlers {
           total_count: allItems.length,
           filtered_count: filtered.length,
           by_status: byStatus,
-          launch_id: launchId
+          launch_id: launchId,
+          ...(includeDetailedStatuses ? {
+            launchDetailedStatuses: getLaunchDetailedStatusCounts(launch, `launch ${launchId}`),
+            detailedStatuses: getTestRunDetailedStatusCounts(filtered, detailedStatusScope)
+          } : {})
         }, null, 2) }] };
       }
 
@@ -298,6 +414,7 @@ export class ZebrunnerReportingToolHandlers {
           finishTime: test.finishTime,
           issueReferences: test.issueReferences || [],
           knownIssue: test.knownIssue || false,
+          ...(includeDetailedStatuses ? { passedManually: test.passedManually === true } : {}),
           testClass: test.testClass || 'Unknown',
           owner: test.owner,
           stability: test.stability !== undefined ? Math.round((test.stability || 0) * 100) : 0,
@@ -339,6 +456,11 @@ export class ZebrunnerReportingToolHandlers {
         // Optionally include test cases (can be large)
         if (includeTestCases) {
           baseTest.testCases = test.testCases || [];
+        }
+
+        // Optionally include a compact artifact summary (names only; no downloads)
+        if (includeArtifacts) {
+          baseTest.artifacts = compactArtifactSummary((test as any).artifacts);
         }
         
         return baseTest;
@@ -484,6 +606,13 @@ export class ZebrunnerReportingToolHandlers {
       if (limit && limit > 0) {
         limitedTests = filteredTests.slice(0, limit);
       }
+
+      const launchDetailedStatuses = includeDetailedStatuses
+        ? getLaunchDetailedStatusCounts(launch, `launch ${launchId}`)
+        : undefined;
+      const testRunDetailedStatuses = includeDetailedStatuses
+        ? getTestRunDetailedStatusCounts(filteredTests, detailedStatusScope)
+        : undefined;
       
       // Prepare result based on mode
       const result: any = {
@@ -498,6 +627,13 @@ export class ZebrunnerReportingToolHandlers {
         launchPlatform: launch.platform,
         launchStartedAt: launch.startedAt,
         launchEndedAt: launch.endedAt,
+        ...(includeDetailedStatuses ? {
+          // Prominent union counters first so compact/summary responses surface
+          // passedManually / eitherCondition before heavy summary.byTestClass noise.
+          manualKnownIssueSummary: testRunDetailedStatuses!.manualAndKnownIssue,
+          launchDetailedStatuses,
+          testRunDetailedStatuses,
+        } : {}),
         summary: stats,
         
         // Always include top 20 most unstable tests (lightweight)
@@ -508,6 +644,7 @@ export class ZebrunnerReportingToolHandlers {
           status: t.status,
           testClass: t.testClass,
           knownIssue: t.knownIssue,
+          ...(includeDetailedStatuses ? { passedManually: t.passedManually } : {}),
           durationSeconds: t.durationSeconds,
           issueReferences: t.issueReferencesWithUrls || t.issueReferences,
           testUrl: t.testUrl
@@ -593,6 +730,7 @@ export class ZebrunnerReportingToolHandlers {
     outputStyle?: 'strict' | 'default';
     outputFormat?: 'jira' | 'json' | 'dto' | 'summary' | 'detailed';
     count_only?: boolean;
+    includeDetailedStatuses?: boolean;
     chart?: 'none' | 'png' | 'html' | 'text';
     chart_type?: 'auto' | 'pie' | 'bar' | 'stacked_bar' | 'horizontal_bar' | 'line';
   }) {
@@ -605,6 +743,7 @@ export class ZebrunnerReportingToolHandlers {
       outputStyle = 'strict',
       outputFormat = 'jira',
       count_only = false,
+      includeDetailedStatuses = false,
       chart = 'none',
       chart_type = 'auto' as const,
     } = input;
@@ -651,6 +790,14 @@ export class ZebrunnerReportingToolHandlers {
         status: 'STABLE' | 'WATCH' | 'UNSTABLE' | 'ERROR';
         note?: string;
         linkedIssues?: Array<{ key: string; url?: string; type?: string }>;
+        detailedStatuses?: {
+          current: ReturnType<typeof getTestRunDetailedStatusCounts>;
+          previous: ReturnType<typeof getTestRunDetailedStatusCounts>;
+        };
+        manualVsAutomatic?: {
+          current: { passedManually: number; otherPassed: number };
+          previous: { passedManually: number; otherPassed: number };
+        };
       }> = [];
 
       const linkedIssuesConfig = {
@@ -778,7 +925,23 @@ export class ZebrunnerReportingToolHandlers {
             deltaWoW,
             status,
             note,
-            linkedIssues: currentMetrics.linkedIssues
+            linkedIssues: currentMetrics.linkedIssues,
+            ...(includeDetailedStatuses ? {
+              detailedStatuses: {
+                current: currentMetrics.detailedStatuses,
+                previous: previousMetrics.detailedStatuses
+              },
+              manualVsAutomatic: {
+                current: {
+                  passedManually: currentMetrics.passedManually,
+                  otherPassed: currentMetrics.passedAutomatically
+                },
+                previous: {
+                  passedManually: previousMetrics.passedManually,
+                  otherPassed: previousMetrics.passedAutomatically
+                }
+              }
+            } : {})
           });
         } catch (error: any) {
           suiteResults.push({
@@ -894,6 +1057,8 @@ export class ZebrunnerReportingToolHandlers {
     const items = testRuns.items || [];
 
     let passed = 0;
+    let passedManually = 0;
+    let passedAutomatically = 0;
     let failed = 0;
     let skipped = 0;
     let flaky = 0;
@@ -905,6 +1070,11 @@ export class ZebrunnerReportingToolHandlers {
       this.collectTestIdentifiers(test, testIdentifiers);
       totalTestCasesCovered += test.testCases?.length ?? 0;
       const status = (test.status || '').toUpperCase();
+      if (test.passedManually === true) {
+        passedManually += 1;
+      } else if (status === 'PASSED') {
+        passedAutomatically += 1;
+      }
       if (status === 'PASSED' || test.passedManually === true) {
         passed += 1;
       } else if (status === 'FAILED' || status === 'ABORTED') {
@@ -954,11 +1124,14 @@ export class ZebrunnerReportingToolHandlers {
       total,
       totalTestCasesCovered,
       passed,
+      passedManually,
+      passedAutomatically,
       failed,
       skipped,
       flaky,
       passRate,
-      linkedIssues: Array.from(linkedIssuesMap.values())
+      linkedIssues: Array.from(linkedIssuesMap.values()),
+      detailedStatuses: getTestRunDetailedStatusCounts(items, "allLaunchTests")
     };
   }
 
@@ -1282,6 +1455,14 @@ export class ZebrunnerReportingToolHandlers {
       status: 'STABLE' | 'WATCH' | 'UNSTABLE' | 'ERROR';
       note?: string;
       linkedIssues?: Array<{ key: string; url?: string; type?: string }>;
+      detailedStatuses?: {
+        current: ReturnType<typeof getTestRunDetailedStatusCounts>;
+        previous: ReturnType<typeof getTestRunDetailedStatusCounts>;
+      };
+      manualVsAutomatic?: {
+        current: { passedManually: number; otherPassed: number };
+        previous: { passedManually: number; otherPassed: number };
+      };
     }>,
     thresholds: { stable: number; watch: number },
     linkedIssuesConfig: { enabled: boolean; limit: number; position: 'after_comparison' | 'after_status' | 'end' },
@@ -1312,6 +1493,17 @@ export class ZebrunnerReportingToolHandlers {
         : `${suite.deltaWoW >= 0 ? '+' : ''}${suite.deltaWoW}%`;
       report += `| ${suite.suite} | ${passRate} | ${total} | ${failed} | ${skipped} | ${flaky} | ${delta} |\n`;
     });
+
+    const detailedSuites = suites.filter((suite) => suite.manualVsAutomatic);
+    if (detailedSuites.length > 0) {
+      report += `\n### Manual vs Automatic Pass Breakdown\n\n`;
+      report += `| Suite | Current Manual | Current Other Passed | Previous Manual | Previous Other Passed |\n`;
+      report += `|------|----------------|----------------------|-----------------|-----------------------|\n`;
+      detailedSuites.forEach((suite) => {
+        const breakdown = suite.manualVsAutomatic!;
+        report += `| ${suite.suite} | ${breakdown.current.passedManually} | ${breakdown.current.otherPassed} | ${breakdown.previous.passedManually} | ${breakdown.previous.otherPassed} |\n`;
+      });
+    }
 
     if (detailLevel === 'detailed' && buildComparisonSummary) {
       report += this.buildLaunchMappingSection(buildComparisonSummary);
@@ -1432,8 +1624,8 @@ export class ZebrunnerReportingToolHandlers {
   /**
    * Get launcher summary - quick overview without detailed test sessions
    */
-  async getLauncherSummary(input: { projectKey?: string; projectId?: number; launchId: number; format?: 'dto' | 'json' | 'string'; jira_base_url?: string; chart?: 'none' | 'png' | 'html' | 'text'; chart_type?: 'auto' | 'pie' | 'bar' | 'stacked_bar' | 'horizontal_bar' | 'line' }) {
-    const { projectKey, projectId, launchId, format = 'json', jira_base_url, chart = 'none', chart_type = 'auto' as const } = input;
+  async getLauncherSummary(input: { projectKey?: string; projectId?: number; launchId: number; format?: 'dto' | 'json' | 'string'; jira_base_url?: string; chart?: 'none' | 'png' | 'html' | 'text'; chart_type?: 'auto' | 'pie' | 'bar' | 'stacked_bar' | 'horizontal_bar' | 'line'; includeDetailedStatuses?: boolean }) {
+    const { projectKey, projectId, launchId, format = 'json', jira_base_url, chart = 'none', chart_type = 'auto' as const, includeDetailedStatuses = false } = input;
 
     try {
       if (!projectKey && !projectId) {
@@ -1469,6 +1661,9 @@ export class ZebrunnerReportingToolHandlers {
           blocked: launch.blocked || 0,
           aborted: launch.aborted || 0,
           total: (launch.passed || 0) + (launch.failed || 0) + (launch.skipped || 0) + (launch.blocked || 0) + (launch.aborted || 0),
+          ...(includeDetailedStatuses ? {
+            detailedStatuses: getLaunchDetailedStatusCounts(launch, `launch ${launchId}`)
+          } : {}),
           note: 'These are test counts (not TCM test cases). Each test may cover 0, 1, or many test cases. Use get_launch_test_summary for test case coverage details.'
         }
       };
@@ -1707,30 +1902,19 @@ export class ZebrunnerReportingToolHandlers {
   /**
    * Analyze test failure by ID - Deep forensic analysis
    */
-  async analyzeTestFailureById(input: {
-    testId: number;
-    testRunId: number;
-    projectKey?: string;
-    projectId?: number;
-    includeScreenshots?: boolean;
-    includeLogs?: boolean;
-    includeArtifacts?: boolean;
-    includePageSource?: boolean;
-    includeVideo?: boolean;
-    analyzeSimilarFailures?: boolean;
-    analyzeScreenshotsWithAI?: boolean;
-    screenshotAnalysisType?: 'basic' | 'detailed';
-    format?: 'detailed' | 'summary' | 'jira';
-    compareWithLastPassed?: {
-      enabled: boolean;
-      includeLogs?: boolean;
-      includeScreenshots?: boolean;
-      includeVideo?: boolean;
-      includeEnvironment?: boolean;
-      includeDuration?: boolean;
-    };
-    jira_base_url?: string;
-  }) {
+  async analyzeTestFailureById(input: AnalyzeTestFailureArgs) {
+    return (await this.analyzeTestFailureWithEvidence(input)).result;
+  }
+
+  /**
+   * Core of analyzeTestFailureById. Returns the rendered result AND the structured artifact
+   * evidence (side channel used by analyzeLaunchFailures so it never has to parse evidence text).
+   */
+  private async analyzeTestFailureWithEvidence(input: AnalyzeTestFailureArgs): Promise<{
+    result: { content: Array<{ type: "text"; text: string }> };
+    evidence: ArtifactEvidence | null;
+  }> {
+    let evidence: ArtifactEvidence | null = null;
     const {
       testId,
       testRunId,
@@ -1746,7 +1930,8 @@ export class ZebrunnerReportingToolHandlers {
       screenshotAnalysisType = 'detailed',
       format = 'detailed',
       compareWithLastPassed,
-      jira_base_url
+      jira_base_url,
+      redactPageSource = false
     } = input;
 
     try {
@@ -1769,6 +1954,19 @@ export class ZebrunnerReportingToolHandlers {
       if (!testRun) {
         throw new Error(`Test ID ${testId} not found in launch ${testRunId} (${allTestRuns.items.length} tests scanned)`);
       }
+
+      // Artifact evidence (never throws; failures become warnings). Null when both flags are off.
+      evidence = await loadArtifactEvidence({
+        tcm: this.tcmClient,
+        testArtifacts: testRun.artifacts,
+        testId,
+        testName: testRun.name,
+        errorMessage: testRun.message,
+        includeArtifacts,
+        includePageSource,
+        redact: redactPageSource,
+        budget: input.evidenceBudget,
+      });
 
       let logsAndScreenshots;
       let logsFetchError: string | null = null;
@@ -1807,8 +2005,11 @@ export class ZebrunnerReportingToolHandlers {
         }
       }
 
-      // Classify the error
-      const errorClassification = this.classifyError(testRun.message || '', logAnalysis?.errorLogs || []);
+      // Classify the error (page-source signals refine the category when available)
+      const errorClassification = refineClassification(
+        this.classifyError(testRun.message || '', logAnalysis?.errorLogs || []),
+        evidence
+      );
 
       if (format === 'jira') {
         const jiraTicket = await this.generateJiraTicketForTest({
@@ -1823,16 +2024,20 @@ export class ZebrunnerReportingToolHandlers {
           screenshots,
           similarFailures,
           baseUrl: this.reportingClient['config'].baseUrl,
-          jiraBaseUrlOverride: jira_base_url
+          jiraBaseUrlOverride: jira_base_url,
+          evidence
         });
 
         return {
-          content: [
-            {
-              type: "text" as const,
-              text: jiraTicket
-            }
-          ]
+          result: {
+            content: [
+              {
+                type: "text" as const,
+                text: jiraTicket
+              }
+            ]
+          },
+          evidence
         };
       }
 
@@ -1869,7 +2074,9 @@ export class ZebrunnerReportingToolHandlers {
               currentTestRun: testRun,
               currentLogs: logsAndScreenshots,
               compareOptions: compareWithLastPassed,
-              lastPassedExecution: lastPassed
+              lastPassedExecution: lastPassed,
+              currentEvidence: evidence,
+              redactPageSource
             });
           }
         } catch (error: any) {
@@ -1895,7 +2102,9 @@ export class ZebrunnerReportingToolHandlers {
         analyzeScreenshotsWithAI,
         screenshotAnalysisType,
         comparisonData,
-        jiraBaseUrlOverride: jira_base_url
+        jiraBaseUrlOverride: jira_base_url,
+        evidence,
+        showNoArtifactsLine: !input.suppressNoArtifactsLine
       });
 
       const warnings: string[] = [];
@@ -1907,22 +2116,28 @@ export class ZebrunnerReportingToolHandlers {
         : '';
 
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: analysisReport + warningBlock
-          }
-        ]
+        result: {
+          content: [
+            {
+              type: "text" as const,
+              text: analysisReport + warningBlock
+            }
+          ]
+        },
+        evidence
       };
 
     } catch (error: any) {
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Error analyzing test failure: ${error.message}`
-          }
-        ]
+        result: {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error analyzing test failure: ${error.message}`
+            }
+          ]
+        },
+        evidence
       };
     }
   }
@@ -2140,6 +2355,8 @@ export class ZebrunnerReportingToolHandlers {
     currentLogs: any;
     compareOptions: any;
     lastPassedExecution: any;
+    currentEvidence?: ArtifactEvidence | null;
+    redactPageSource?: boolean;
   }): Promise<any> {
     const { testId, projectId, currentTestRun, currentLogs, compareOptions, lastPassedExecution } = params;
 
@@ -2251,6 +2468,39 @@ export class ZebrunnerReportingToolHandlers {
       }
     }
 
+    // Compare artifacts / page-source signals (only when artifact evidence was requested for the current run)
+    if (params.currentEvidence) {
+      try {
+        const passedEvidence = await loadArtifactEvidence({
+          tcm: this.tcmClient,
+          testArtifacts: lastPassedTestRun.artifacts,
+          testId: lastPassedTestRun.id,
+          testName: lastPassedTestRun.name,
+          includeArtifacts: true,
+          includePageSource: !!params.currentEvidence.pageSource,
+          redact: params.redactPageSource,
+        });
+        if (passedEvidence) {
+          const names = diffArtifactNames(params.currentEvidence.artifacts, passedEvidence.artifacts);
+          const signalDiffs =
+            params.currentEvidence.pageSource && passedEvidence.pageSource
+              ? diffSignals(params.currentEvidence.pageSource.signals, passedEvidence.pageSource.signals)
+              : [];
+          comparisonData.artifacts = {
+            currentCount: params.currentEvidence.artifacts.length,
+            lastPassedCount: passedEvidence.artifacts.length,
+            onlyInFailed: names.onlyFailed,
+            onlyInLastPassed: names.onlyPassed,
+            signalDifferences: signalDiffs,
+            pageSourceCompared: !!(params.currentEvidence.pageSource && passedEvidence.pageSource),
+            warnings: passedEvidence.warnings,
+          };
+        }
+      } catch (error: any) {
+        comparisonData.artifacts = { error: 'Failed to compare artifacts' };
+      }
+    }
+
     return comparisonData;
   }
 
@@ -2273,6 +2523,8 @@ export class ZebrunnerReportingToolHandlers {
     screenshotAnalysisType?: 'basic' | 'detailed';
     comparisonData?: any;
     jiraBaseUrlOverride?: string;
+    evidence?: ArtifactEvidence | null;
+    showNoArtifactsLine?: boolean;
   }): Promise<string> {
     const {
       testRun,
@@ -2289,7 +2541,9 @@ export class ZebrunnerReportingToolHandlers {
       analyzeScreenshotsWithAI = false,
       screenshotAnalysisType = 'detailed',
       comparisonData,
-      jiraBaseUrlOverride
+      jiraBaseUrlOverride,
+      evidence,
+      showNoArtifactsLine = true
     } = params;
 
     const wallClockDuration = testRun.finishTime && testRun.startTime
@@ -2323,7 +2577,8 @@ export class ZebrunnerReportingToolHandlers {
         screenshots,
         similarFailures,
         testSessionUrl,
-        baseUrl
+        baseUrl,
+        evidence
       });
     }
 
@@ -2429,6 +2684,29 @@ export class ZebrunnerReportingToolHandlers {
           } else {
             report += `- Current Screenshots: ${comparisonData.screenshots.currentCount}\n`;
             report += `- Last Passed Screenshots: ${comparisonData.screenshots.lastPassedCount}\n`;
+          }
+          report += `\n`;
+        }
+
+        if (comparisonData.artifacts) {
+          report += `**Artifact Comparison:**\n`;
+          if (comparisonData.artifacts.error) {
+            report += `- ⚠️ ${comparisonData.artifacts.error}\n`;
+          } else {
+            report += `- Current Artifacts: ${comparisonData.artifacts.currentCount}\n`;
+            report += `- Last Passed Artifacts: ${comparisonData.artifacts.lastPassedCount}\n`;
+            if (comparisonData.artifacts.onlyInFailed.length > 0) {
+              report += `- Only in failed run: ${comparisonData.artifacts.onlyInFailed.join(', ')}\n`;
+            }
+            if (comparisonData.artifacts.onlyInLastPassed.length > 0) {
+              report += `- Only in last passed run: ${comparisonData.artifacts.onlyInLastPassed.join(', ')}\n`;
+            }
+            for (const d of comparisonData.artifacts.signalDifferences) {
+              report += `- 🔶 ${d}\n`;
+            }
+            for (const w of comparisonData.artifacts.warnings || []) {
+              report += `- ⚠️ ${w}\n`;
+            }
           }
           report += `\n`;
         }
@@ -2576,6 +2854,9 @@ export class ZebrunnerReportingToolHandlers {
         }
       }
     }
+
+    // Artifacts and page-source signals (empty string when evidence was not requested)
+    report += renderEvidenceMarkdown(evidence, { format: 'detailed', baseUrl, showNone: showNoArtifactsLine });
 
     // Screenshots with optional AI analysis (from test sessions)
     // Collect all screenshots from all sessions
@@ -2770,6 +3051,7 @@ export class ZebrunnerReportingToolHandlers {
     similarFailures: any[];
     testSessionUrl: string;
     baseUrl: string;
+    evidence?: ArtifactEvidence | null;
   }): Promise<string> {
     const {
       testRun,
@@ -2784,7 +3066,8 @@ export class ZebrunnerReportingToolHandlers {
       screenshots,
       similarFailures,
       testSessionUrl,
-      baseUrl
+      baseUrl,
+      evidence
     } = params;
 
     let report = `# 🔍 Test Failure Summary: ${testId}\n\n`;
@@ -2879,6 +3162,8 @@ export class ZebrunnerReportingToolHandlers {
       report += `**Similar Failures:** ${similarFailures.length} found in this launch\n`;
     }
 
+    report += renderEvidenceMarkdown(evidence, { format: 'summary', baseUrl });
+
     const launchUrl = `${baseUrl}/projects/${projectKey}/automation-launches/${testRunId}`;
     report += `\n**[View Test Details](${testSessionUrl})** | **[View Launch](${launchUrl})**\n`;
 
@@ -2908,6 +3193,16 @@ export class ZebrunnerReportingToolHandlers {
       recommendations += `2. ✅ **Improve Wait Strategies**\n`;
       recommendations += `   - Use explicit waits instead of implicit waits\n`;
       recommendations += `   - Wait for specific conditions before proceeding\n\n`;
+    } else if (errorClassification.category === 'Application Crash / ANR') {
+      recommendations += `### Immediate Actions (High Priority)\n\n`;
+      recommendations += `1. ✅ **Investigate the App Crash / ANR**\n`;
+      recommendations += `   - Check device logs (logcat) and crash reports for this build\n`;
+      recommendations += `   - Re-run on another device to rule out device-specific problems\n\n`;
+    } else if (errorClassification.category === 'Test Setup Issue') {
+      recommendations += `### Immediate Actions (High Priority)\n\n`;
+      recommendations += `1. ✅ **Handle the Permission Dialog**\n`;
+      recommendations += `   - Grant required permissions in test setup or auto-accept them\n`;
+      recommendations += `   - Reset app permissions between runs\n\n`;
     } else if (errorClassification.category === 'Business Issue') {
       recommendations += `### Immediate Actions (High Priority)\n\n`;
       recommendations += `1. ✅ **Verify Expected Values**\n`;
@@ -2960,26 +3255,81 @@ export class ZebrunnerReportingToolHandlers {
         detectImageFormat 
       } = await import('../utils/screenshot-analyzer.js');
 
+      // Non-image guard (v9.4.5): artifacts such as failure_page_source_*.xml share the /files/<uuid>
+      // URL shape with screenshots. Never push them through the image pipeline.
+      const fileUuid = extractFileUuid(screenshotUrl);
+      let fileMeta: { contentType?: string | null; name?: string } | null = null;
+      if (fileUuid && this.tcmClient) {
+        try {
+          fileMeta = await this.tcmClient.getFileMetadata(fileUuid);
+        } catch {
+          fileMeta = null; // metadata is best-effort; byte sniffing below still protects us
+        }
+        if (fileMeta?.contentType && !isImageContentType(fileMeta.contentType)) {
+          return this.artifactHandlers.downloadByUuid(
+            fileUuid,
+            { outputPath, maxBytes: undefined },
+            { delegatedFrom: "adv_download_test_screenshot", note: `Not an image (${fileMeta.contentType}); delivered through the artifact download path. Use adv_download_artifact to read it.`, ...(testId ? { testId } : {}) },
+          );
+        }
+      }
+
       // Download screenshot using authenticated client
       const imageBuffer = await this.reportingClient.downloadScreenshot(screenshotUrl);
 
-      // Get metadata
-      const metadata = await getImageMetadata(imageBuffer);
+      // Get metadata (falls back to the artifact path if the bytes are not a decodable image)
+      let metadata;
+      try {
+        metadata = await getImageMetadata(imageBuffer);
+      } catch (imageError) {
+        if (detectImageFormat(imageBuffer) !== 'unknown') throw imageError;
+        return this.artifactHandlers.deliverBuffer({
+          buffer: imageBuffer,
+          uuid: fileUuid,
+          name: fileMeta?.name,
+          contentType: fileMeta?.contentType ?? undefined,
+          outputPath,
+          context: {
+            delegatedFrom: "adv_download_test_screenshot",
+            note: "Content is not an image; delivered through the artifact download path. Use adv_download_artifact to read it.",
+            ...(testId ? { testId } : {}),
+          },
+        });
+      }
       const format = detectImageFormat(imageBuffer);
 
       // Determine filename
       const timestamp = Date.now();
       const testIdPart = testId ? `_test${testId}` : '';
-      const filename = outputPath || `screenshot${testIdPart}_${timestamp}.${format}`;
+      const filename = `screenshot${testIdPart}_${timestamp}.${format}`;
 
-      // Save to temp directory if not using custom path
-      const localPath = outputPath || await saveScreenshotToTemp(imageBuffer, filename);
+      let localPath: string | undefined;
+      const notes: string[] = [];
+      if (!diskWritesAllowed()) {
+        if (outputPath) {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ success: false, screenshotUrl, reason: "disk_writes_disabled", message: DISK_WRITES_DISABLED_MESSAGE }, null, 2) }],
+          };
+        }
+        notes.push(DISK_WRITES_DISABLED_MESSAGE);
+      } else if (outputPath) {
+        try {
+          localPath = saveToArtifactLocation(imageBuffer, outputPath, safeFileName(filename), notes);
+        } catch (pathError) {
+          if (!(pathError instanceof ArtifactPathError)) throw pathError;
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ success: false, screenshotUrl, reason: "output_path_not_allowed", message: pathError.message }, null, 2) }],
+          };
+        }
+      } else {
+        localPath = await saveScreenshotToTemp(imageBuffer, filename);
+      }
 
-      // Prepare response
       const result: any = {
         success: true,
         screenshotUrl,
-        localPath,
+        ...(localPath ? { localPath } : {}),
+        ...(notes.length ? { notes } : {}),
         metadata: {
           fileSize: imageBuffer.length,
           format,
@@ -3000,8 +3350,20 @@ export class ZebrunnerReportingToolHandlers {
         result.projectKey = projectKey;
       }
 
+      // HTTP mode writes nothing to disk, so without inline bytes the caller gets no image at all.
+      // Return it inline by default there (capped like other artifact returns); explicit returnBase64 is unchanged.
+      const inlineByDefault = !diskWritesAllowed() && !outputPath;
       if (returnBase64) {
         result.base64 = bufferToBase64(imageBuffer);
+      } else if (inlineByDefault) {
+        if (imageBuffer.length <= MAX_RETURN_BYTES_CAP) {
+          result.base64 = bufferToBase64(imageBuffer);
+        } else {
+          result.notes = [
+            ...(result.notes ?? []),
+            `Image is ${imageBuffer.length} bytes, above the ${MAX_RETURN_BYTES_CAP / (1024 * 1024)} MiB inline limit; it was not returned.`,
+          ];
+        }
       }
 
       return {
@@ -3024,6 +3386,21 @@ export class ZebrunnerReportingToolHandlers {
     }
   }
 
+  /** True when the bytes decode as an image (magic bytes first, then the image library). */
+  private async isDecodableImage(
+    buffer: Buffer,
+    getImageMetadata: (b: Buffer) => Promise<unknown>
+  ): Promise<boolean> {
+    const { detectImageFormat } = await import('../utils/screenshot-analyzer.js');
+    if (detectImageFormat(buffer) !== 'unknown') return true;
+    try {
+      await getImageMetadata(buffer);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Analyze screenshot with optional OCR and visual analysis
    * Returns analysis that can be used by Claude's vision capabilities via MCP
@@ -3035,10 +3412,12 @@ export class ZebrunnerReportingToolHandlers {
     enableOCR?: boolean;
     analysisType?: 'basic' | 'detailed';
     expectedState?: string;
+    artifactUuid?: string;
   }) {
     const {
-      screenshotUrl,
+      screenshotUrl: screenshotUrlInput,
       screenshotPath,
+      artifactUuid,
       testId,
       enableOCR = false,
       analysisType = 'basic',
@@ -3056,6 +3435,13 @@ export class ZebrunnerReportingToolHandlers {
 
       let imageBuffer: Buffer;
 
+      // artifactUuid (from adv_list_test_artifacts) is shorthand for /files/<uuid>
+      const normalizedUuid = artifactUuid ? extractFileUuid(artifactUuid) : undefined;
+      if (artifactUuid && !normalizedUuid) {
+        throw new Error('artifactUuid must be a file UUID or a /files/<uuid> value');
+      }
+      const screenshotUrl = screenshotUrlInput ?? (normalizedUuid ? `/files/${normalizedUuid}` : undefined);
+
       // Get image buffer from URL or path
       if (screenshotUrl) {
         imageBuffer = await this.reportingClient.downloadScreenshot(screenshotUrl);
@@ -3063,7 +3449,25 @@ export class ZebrunnerReportingToolHandlers {
         const fs = await import('fs');
         imageBuffer = await fs.promises.readFile(screenshotPath);
       } else {
-        throw new Error('Either screenshotUrl or screenshotPath must be provided');
+        throw new Error('Either screenshotUrl, artifactUuid or screenshotPath must be provided');
+      }
+
+      // Non-image guard (v9.4.5): page sources / logs must not go through the image pipeline.
+      if (!(await this.isDecodableImage(imageBuffer, getImageMetadata))) {
+        const guardUuid = extractFileUuid(screenshotUrl);
+        let contentType: string | undefined;
+        if (guardUuid && this.tcmClient) {
+          try {
+            contentType = (await this.tcmClient.getFileMetadata(guardUuid)).contentType ?? undefined;
+          } catch { /* best effort */ }
+        }
+        return {
+          content: [{
+            type: "text" as const,
+            text: `This file is not an image${contentType ? ` (${contentType})` : ''}, so screenshot analysis does not apply. ` +
+              `Use adv_download_artifact${guardUuid ? ` with uuid ${guardUuid}` : ''} to read it as text.`
+          }]
+        };
       }
 
       // Perform basic analysis
@@ -3494,6 +3898,7 @@ export class ZebrunnerReportingToolHandlers {
     similarFailures: any[];
     baseUrl: string;
     jiraBaseUrlOverride?: string;
+    evidence?: ArtifactEvidence | null;
   }): Promise<string> {
     const {
       testRun,
@@ -3506,7 +3911,8 @@ export class ZebrunnerReportingToolHandlers {
       logAnalysis,
       screenshots,
       similarFailures,
-      baseUrl
+      baseUrl,
+      evidence
     } = params;
 
     const wallClockDur = testRun.finishTime && testRun.startTime
@@ -3678,6 +4084,9 @@ export class ZebrunnerReportingToolHandlers {
       }
     }
 
+    // Artifacts and page-source signals (empty when evidence was not requested or nothing found)
+    jiraContent += renderEvidenceJira(evidence, baseUrl);
+
     // Similar Failures
     if (similarFailures.length > 0) {
       jiraContent += `h3. Similar Failures Pattern\n\n`;
@@ -3740,6 +4149,9 @@ export class ZebrunnerReportingToolHandlers {
     detailLevel: 'basic' | 'full';
     includeScreenshotAnalysis: boolean;
     screenshotAnalysisType: 'basic' | 'detailed';
+    includePageSource?: boolean;
+    redactPageSource?: boolean;
+    pageSourceLimit?: number;
     baseUrl: string;
   }) {
     const {
@@ -3751,8 +4163,12 @@ export class ZebrunnerReportingToolHandlers {
       detailLevel,
       includeScreenshotAnalysis,
       screenshotAnalysisType,
+      includePageSource = false,
+      redactPageSource = false,
+      pageSourceLimit = 10,
       baseUrl
     } = params;
+    const jiraEvidenceBudget = new EvidenceBudget(pageSourceLimit);
 
     let output = `# 🎫 Jira Tickets - Launch ${launchName}\n\n`;
     output += `Generated: ${new Date().toLocaleString()}\n\n`;
@@ -3851,7 +4267,9 @@ export class ZebrunnerReportingToolHandlers {
           includeScreenshots: true,
           includeLogs: true,
           includeArtifacts: true,
-          includePageSource: false,
+          includePageSource,
+          redactPageSource,
+          evidenceBudget: jiraEvidenceBudget,
           includeVideo: true,
           analyzeSimilarFailures: true,
           analyzeScreenshotsWithAI: includeScreenshotAnalysis,
@@ -4242,6 +4660,10 @@ export class ZebrunnerReportingToolHandlers {
     count_only?: boolean;
     chart?: 'none' | 'png' | 'html' | 'text';
     chart_type?: 'auto' | 'pie' | 'bar' | 'stacked_bar' | 'horizontal_bar' | 'line';
+    includeArtifacts?: boolean;
+    includePageSource?: boolean;
+    pageSourceMaxTests?: number;
+    redactPageSource?: boolean;
   }) {
     const {
       testRunId,
@@ -4249,6 +4671,10 @@ export class ZebrunnerReportingToolHandlers {
       projectId,
       filterType = 'without_issues',
       includeScreenshotAnalysis = false,
+      includeArtifacts = true,
+      includePageSource = false,
+      pageSourceMaxTests = 10,
+      redactPageSource = false,
       screenshotAnalysisType = 'detailed',
       format = 'summary',
       jiraDetailLevel = 'full',
@@ -4439,6 +4865,34 @@ export class ZebrunnerReportingToolHandlers {
       const analysisResults: any[] = [];
       const startTime = Date.now();
 
+      // Structured artifact evidence per test (side channel: never parsed back out of the text).
+      const evidenceByTest = new Map<number, ArtifactEvidence | null>();
+      const pageSourceLimit = Math.min(pageSourceMaxTests, getEvidenceMaxFiles());
+      const evidenceBudget = new EvidenceBudget(pageSourceLimit);
+      const analyzeOne = async (test: any) => {
+        const { result, evidence } = await this.analyzeTestFailureWithEvidence({
+          testId: test.id,
+          testRunId,
+          projectKey,
+          projectId: resolvedProjectId,
+          includeScreenshots: true,
+          includeLogs: true,
+          includeArtifacts,
+          // Jira format runs its own analysis below; avoid spending the budget twice
+          includePageSource: format === 'jira' ? false : includePageSource,
+          redactPageSource,
+          evidenceBudget,
+          suppressNoArtifactsLine: true,
+          includeVideo: false,
+          analyzeSimilarFailures: false,
+          analyzeScreenshotsWithAI: includeScreenshotAnalysis,
+          screenshotAnalysisType,
+          format: format === 'detailed' ? 'detailed' : 'summary'
+        });
+        evidenceByTest.set(test.id, evidence);
+        return result;
+      };
+
       report += `## 🔬 Analyzing Tests...\n\n`;
 
       if (executionMode === 'sequential') {
@@ -4448,21 +4902,7 @@ export class ZebrunnerReportingToolHandlers {
           try {
             report += `Progress: ${i + 1}/${actualLimit} - Analyzing test ${test.id}...\n`;
             
-            const analysis = await this.analyzeTestFailureById({
-              testId: test.id,
-              testRunId,
-              projectKey,
-              projectId: resolvedProjectId,
-              includeScreenshots: true,
-              includeLogs: true,
-              includeArtifacts: false,
-              includePageSource: false,
-              includeVideo: false,
-              analyzeSimilarFailures: false,
-              analyzeScreenshotsWithAI: includeScreenshotAnalysis,
-              screenshotAnalysisType,
-              format: format === 'detailed' ? 'detailed' : 'summary'
-            });
+            const analysis = await analyzeOne(test);
 
             analysisResults.push({
               testId: test.id,
@@ -4487,21 +4927,7 @@ export class ZebrunnerReportingToolHandlers {
         // Parallel execution
         const promises = testsToAnalyze.map(async (test: any) => {
           try {
-            const analysis = await this.analyzeTestFailureById({
-              testId: test.id,
-              testRunId,
-              projectKey,
-              projectId: resolvedProjectId,
-              includeScreenshots: true,
-              includeLogs: true,
-              includeArtifacts: false,
-              includePageSource: false,
-              includeVideo: false,
-              analyzeSimilarFailures: false,
-              analyzeScreenshotsWithAI: includeScreenshotAnalysis,
-              screenshotAnalysisType,
-              format: format === 'detailed' ? 'detailed' : 'summary'
-            });
+            const analysis = await analyzeOne(test);
 
             return {
               testId: test.id,
@@ -4532,21 +4958,7 @@ export class ZebrunnerReportingToolHandlers {
 
           const batchPromises = batch.map(async (test: any) => {
             try {
-              const analysis = await this.analyzeTestFailureById({
-                testId: test.id,
-                testRunId,
-                projectKey,
-                projectId: resolvedProjectId,
-                includeScreenshots: true,
-                includeLogs: true,
-                includeArtifacts: false,
-                includePageSource: false,
-                includeVideo: false,
-                analyzeSimilarFailures: false,
-                analyzeScreenshotsWithAI: includeScreenshotAnalysis,
-                screenshotAnalysisType,
-                format: format === 'detailed' ? 'detailed' : 'summary'
-              });
+              const analysis = await analyzeOne(test);
 
               return {
                 testId: test.id,
@@ -4678,6 +5090,10 @@ export class ZebrunnerReportingToolHandlers {
       report += `**Key Findings:**\n\n`;
       report += `- **${actualLimit} failed tests analyzed** across ${errorClassifications.size} distinct error categories\n`;
       report += `- **${errorGroups.size} unique failure patterns** detected\n`;
+      if (includePageSource) {
+        const withSource = Array.from(evidenceByTest.values()).filter(e => e?.pageSource).length;
+        report += `- **Page sources analyzed:** ${withSource} of ${evidenceByTest.size} test(s) (limit ${pageSourceLimit})\n`;
+      }
       report += `- **Average test stability:** ${avgStability}% (${avgStabilityNum < 50 ? '🔴 Critical' : avgStabilityNum < 80 ? '🟡 Needs Attention' : '🟢 Acceptable'})\n`;
       
       // Identify most critical issues
@@ -4910,6 +5326,15 @@ export class ZebrunnerReportingToolHandlers {
               report += `- [Test ${test.testId}](${testUrl}): [${clickableTestName}](${testUrl})\n`;
             }
             report += `\n`;
+            // Page-source signals shared across the group (only when evidence was requested)
+            const groupSignals = new Set<string>();
+            for (const test of tests) {
+              const s = signalSummary(evidenceByTest.get(test.testId));
+              if (s) groupSignals.add(s);
+            }
+            if (groupSignals.size > 0) {
+              report += `**Page-source signals:** ${Array.from(groupSignals).join(' | ')}\n\n`;
+            }
             groupNum++;
           }
         }
@@ -5171,8 +5596,15 @@ export class ZebrunnerReportingToolHandlers {
           detailLevel: jiraDetailLevel,
           includeScreenshotAnalysis,
           screenshotAnalysisType,
+          includePageSource,
+          redactPageSource,
+          pageSourceLimit,
           baseUrl: this.reportingClient['config'].baseUrl
         });
+      }
+
+      if (includeArtifacts && !includePageSource) {
+        report += steeringHint("analyze_launch_failures_artifacts", { id: testRunId });
       }
 
       return {
@@ -5280,6 +5712,13 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       if (result.failureAnalysis.stackTrace) {
         report += `<details>\n<summary>📋 Full Stack Trace (click to expand)</summary>\n\n\`\`\`\n${result.failureAnalysis.stackTrace.substring(0, 3000)}\n\`\`\`\n</details>\n\n`;
       }
+
+      // Artifact evidence (page source signals, artifact list) - empty when not requested
+      report += renderEvidenceMarkdown(result.artifactEvidence, {
+        format: 'detailed',
+        baseUrl: this.reportingClient['config'].baseUrl,
+        showNone: true
+      });
 
       // NEW: Multi-Test Case Comparison (for tests with multiple TCs)
       if (result.multiTestCaseComparison) {
@@ -5771,6 +6210,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
     projectId: number,
     includeTestDetails: boolean,
     includeAttemptsDetails: boolean,
+    includeDetailedStatuses: boolean,
     sessionResolution: SessionResolutionStrategy = 'auto',
     mediumThreshold = ZebrunnerReportingToolHandlers.DEFAULT_MEDIUM_THRESHOLD_S,
     longThreshold = ZebrunnerReportingToolHandlers.DEFAULT_LONG_THRESHOLD_S
@@ -5894,7 +6334,10 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
         passed: initialRun!.finishPassed ?? 0,
         failed: initialRun!.finishFailed ?? 0,
         skipped: initialRun!.finishSkipped ?? 0,
-        knownIssue: initialRun!.finishKnownIssue ?? 0
+        knownIssue: initialRun!.finishKnownIssue ?? 0,
+        ...(includeDetailedStatuses ? {
+          passedManually: initialRun!.finishPassedManually ?? "unavailable"
+        } : {})
       };
       attemptsSummary.reRuns = reRuns.map((a, idx) => ({
         attempt: idx + 2,
@@ -5905,7 +6348,10 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
         passed: a.finishPassed ?? 0,
         failed: a.finishFailed ?? 0,
         skipped: a.finishSkipped ?? 0,
-        knownIssue: a.finishKnownIssue ?? 0
+        knownIssue: a.finishKnownIssue ?? 0,
+        ...(includeDetailedStatuses ? {
+          passedManually: a.finishPassedManually ?? "unavailable"
+        } : {})
       }));
     }
 
@@ -5946,6 +6392,10 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       name: launch.name,
       suiteName: launch.testSuite?.name ?? launch.name,
       status: launch.status,
+      ...(includeDetailedStatuses ? {
+        launchDetailedStatuses: getLaunchDetailedStatusCounts(launch, `launch ${launchId}`),
+        testRunDetailedStatuses: getTestRunDetailedStatusCounts(tests, "allLaunchTests")
+      } : {}),
       elapsedSeconds,
       elapsedFormatted: this.formatElapsed(elapsedSeconds),
       attempts: attemptsSummary,
@@ -6046,6 +6496,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
     previousBuild?: string;
     includeTestDetails?: boolean;
     includeAttemptsDetails?: boolean;
+    includeDetailedStatuses?: boolean;
     format?: 'dto' | 'json' | 'string';
     session_resolution?: SessionResolutionStrategy;
     medium_threshold_seconds?: number;
@@ -6064,6 +6515,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       previousBuild,
       includeTestDetails = false,
       includeAttemptsDetails = true,
+      includeDetailedStatuses = false,
       format = 'json',
       session_resolution = 'auto',
       medium_threshold_seconds = ZebrunnerReportingToolHandlers.DEFAULT_MEDIUM_THRESHOLD_S,
@@ -6108,7 +6560,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       // --- Collect metrics for each current launch (parallel) ---
       const currentResults = await Promise.all(
         currentLaunchIds.map(id =>
-          this.collectLaunchRuntimeMetrics(id, resolvedProjectId!, includeTestDetails, includeAttemptsDetails, session_resolution, medium_threshold_seconds, long_threshold_seconds)
+          this.collectLaunchRuntimeMetrics(id, resolvedProjectId!, includeTestDetails, includeAttemptsDetails, includeDetailedStatuses, session_resolution, medium_threshold_seconds, long_threshold_seconds)
         )
       );
 
@@ -6210,7 +6662,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
         if (prevLaunchIds.length > 0) {
           const prevResults = await Promise.all(
             prevLaunchIds.map(id =>
-              this.collectLaunchRuntimeMetrics(id, resolvedProjectId!, false, false, session_resolution, medium_threshold_seconds, long_threshold_seconds)
+              this.collectLaunchRuntimeMetrics(id, resolvedProjectId!, false, false, includeDetailedStatuses, session_resolution, medium_threshold_seconds, long_threshold_seconds)
             )
           );
 
@@ -6419,6 +6871,8 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
     enrich_top_n?: number;
     limit?: number;
     include_history?: boolean;
+    /** Opt-in: attach the artifact summary (names/kinds, no downloads) of each flaky test's latest failure. */
+    include_artifacts?: boolean;
     format?: 'json' | 'string' | 'jira';
     count_only?: boolean;
     chart?: 'none' | 'png' | 'html' | 'text';
@@ -6437,6 +6891,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       enrich_top_n = 10,
       limit = 50,
       include_history = false,
+      include_artifacts = false,
       format = 'json',
       count_only = false,
       chart = 'none',
@@ -6485,6 +6940,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
       const testMap = new Map<string, Array<{
         launchId: number; status: string; stability: number; date: number;
         testClass: string; testCaseIds: number[];
+        testId?: number; artifacts?: any[];
       }>>();
 
       const discoveredSuiteNames = new Set<string>();
@@ -6502,6 +6958,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
               date: t.startTime || launch.startedAt || 0,
               testClass: t.testClass || '',
               testCaseIds: (t.testCases || []).map((tc: any) => tc.testCaseId || tc.id).filter(Boolean),
+              ...(include_artifacts ? { testId: t.id, artifacts: (t as any).artifacts } : {}),
             });
             if (launch.name) discoveredSuiteNames.add(launch.name.split(/[\s/|\\]/)[0]);
           }
@@ -6516,6 +6973,7 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
         tcm_enriched?: boolean; tcm_pass_rate?: string; tcm_executions?: number;
         manual_vs_auto?: string; test_case_key?: string;
         history?: Array<{ date: string; status: string; type: string; launch_id?: number; environment?: string }>;
+        last_failure?: { launch_id: number; test_id?: number; artifacts: CompactArtifactSummary };
       };
 
       const automatedFlaky: FlakyEntry[] = [];
@@ -6563,6 +7021,17 @@ async analyzeTestExecutionVideoTool(input: AnalyzeTestExecutionVideoInput): Prom
             type: 'AUTOMATED',
             launch_id: e.launchId,
           }));
+        }
+
+        if (include_artifacts) {
+          const lastFailed = [...sorted].reverse().find(e => e.status === 'FAILED');
+          if (lastFailed) {
+            entry.last_failure = {
+              launch_id: lastFailed.launchId,
+              test_id: lastFailed.testId,
+              artifacts: compactArtifactSummary(lastFailed.artifacts),
+            };
+          }
         }
 
         automatedFlaky.push(entry);
