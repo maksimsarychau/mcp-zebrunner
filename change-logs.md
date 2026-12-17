@@ -11,6 +11,7 @@
   - **URL input:** pass a launch URL as `url` (`…/projects/KEY/automation-launches/ID?launchView=…&attemptId=…`); project, launch and attempt are parsed from it (`attemptId` is the base64 of the attempt uuid).
   - `refresh=true` re-downloads (running launches), `maxPages` bounds the download. Read-only; logs may contain secrets printed by the CI job.
 - Reporting client: `getExecutorLogAttempts`, `getExecutorLogsPage`.
+- Tests: unit tests (`tests/unit/console-logs.test.ts`) and routing evals (`tests/eval/eval-console-log-tools.ts`, `npm run test:eval:console-logs`).
 
 ### Changed
 
