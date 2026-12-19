@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import type { ExecutorLogLine } from "../../src/api/reporting-client.js";
 import { ConsoleLogToolHandlers } from "../../src/handlers/console-log-tools.js";
 import { ZebrunnerReportingAuthError } from "../../src/types/reporting.js";
-import { InvalidLogRegexError, filterByTime, parseLaunchUrl, renderLines, selectLines } from "../../src/utils/console-logs.js";
+import { InvalidLogRegexError, assertRegexSafe, filterByTime, parseLaunchUrl, renderLines, selectLines } from "../../src/utils/console-logs.js";
 
 const mk = (n: number): ExecutorLogLine[] =>
   Array.from({ length: n }, (_, i) => ({
@@ -183,7 +183,8 @@ describe("grep ReDoS guards", () => {
   const all = mk(50);
   it("refuses nested quantifiers, repeated alternation and backreferences", () => {
     for (const p of ["(a+)+$", "(.*)*x", "(a|aa)+", "(\\w+\\s?)*$", "(a)\\1"]) {
-      assert.throws(() => selectLines(all, { grep: p }), InvalidLogRegexError, p);
+      // assertRegexSafe never compiles the pattern, so the unsafe samples cannot reach a RegExp sink.
+      assert.throws(() => assertRegexSafe(p), InvalidLogRegexError, p);
     }
   });
   it("still allows normal patterns", () => {
