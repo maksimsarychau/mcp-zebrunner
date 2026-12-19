@@ -132,6 +132,14 @@ const CLOUD_EVAL_PROMPT_IDS = [
   "artifacts.neg.metadata_not_download",
   "artifacts.neg.launch_failures_still_routes",
 
+  // v9.4.6 console logs — URL input, selector arguments and "do not hijack existing intents" negatives
+  "console_logs.url_all_logs",
+  "console_logs.grep_context",
+  "console_logs.save_full",
+  "console_logs.second_attempt",
+  "console_logs.neg.per_test_failure_still_routes",
+  "console_logs.neg.artifact_file_still_routes",
+
   // TCM hierarchy / root-suite routing
   "list_test_suites.hierarchy",
   "get_suite_hierarchy.full_tree",

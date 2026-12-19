@@ -89,6 +89,23 @@ export interface TestCaseExecution {
  * Uses access token authentication with bearer token exchange
  * Separate from the TCM Public API client
  */
+export interface ExecutorLogAttempt {
+  launchUuid: string;
+  attemptUuid: string;
+  createdAt?: string;
+  storageRemoved: boolean;
+}
+
+export interface ExecutorLogLine {
+  instant: string;
+  message: string;
+}
+
+export interface ExecutorLogsPage {
+  items: ExecutorLogLine[];
+  nextPageToken?: string;
+}
+
 export class ZebrunnerReportingClient {
   private http: AxiosInstance;
   private config: ZebrunnerReportingConfig;
@@ -577,6 +594,50 @@ export class ZebrunnerReportingClient {
     const response = await this.makeAuthenticatedRequest<any>('GET', url);
     const logsData = response.data || response;
     return LogsAndScreenshotsResponseSchema.parse(logsData);
+  }
+
+  /**
+   * List executor-log attempts of a launch (launch uuid = launch `ciRunId`).
+   * Returns attempt uuids, oldest first.
+   */
+  async getExecutorLogAttempts(launchUuid: string): Promise<ExecutorLogAttempt[]> {
+    const url = `/api/executor-logs/v1/launches/uuid:${encodeURIComponent(launchUuid)}/attempts`;
+    const response = await this.makeAuthenticatedRequest<any>('GET', url);
+    const items = (response?.items ?? response?.data?.items ?? []) as any[];
+    return items
+      .filter((i) => i && typeof i.attemptUuid === 'string')
+      .map((i) => ({
+        launchUuid: String(i.launchUuid ?? launchUuid),
+        attemptUuid: String(i.attemptUuid),
+        createdAt: i.createdAt ? String(i.createdAt) : undefined,
+        storageRemoved: i.storageRemoved === true,
+      }));
+  }
+
+  /**
+   * Fetch one page of console (executor) logs of a launch attempt.
+   * Pages are returned oldest first; follow `nextPageToken` until it is absent.
+   */
+  async getExecutorLogsPage(
+    launchUuid: string,
+    attemptUuid: string,
+    options: { maxPageSize?: number; pageToken?: string } = {}
+  ): Promise<ExecutorLogsPage> {
+    const { maxPageSize = 1000, pageToken } = options;
+    const params = new URLSearchParams({ maxPageSize: String(Math.min(Math.max(maxPageSize, 1), 1000)) });
+    if (pageToken) params.set('pageToken', pageToken);
+    const url =
+      `/api/executor-logs/v1/launches/uuid:${encodeURIComponent(launchUuid)}` +
+      `/attempts/uuid:${encodeURIComponent(attemptUuid)}/logs?${params.toString()}`;
+    const response = await this.makeAuthenticatedRequest<any>('GET', url);
+    const items = (response?.items ?? []) as any[];
+    return {
+      items: items.map((i) => ({ instant: String(i?.instant ?? ''), message: String(i?.message ?? '') })),
+      nextPageToken:
+        typeof response?._meta?.nextPageToken === 'string' && response._meta.nextPageToken.length > 0
+          ? response._meta.nextPageToken
+          : undefined,
+    };
   }
 
   /**

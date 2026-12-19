@@ -28,6 +28,10 @@
     "description": "Read or save one artifact file as attached (page source XML, logs, JSON, text) by uuid or launch+name; default inline limit 1 MiB, save up to 10 MiB, optional redact (off by default); read-only"
   },
   {
+    "name": "adv_get_launch_console_logs",
+    "description": "Read the console (CI executor) log of a launch attempt: downloads the whole log (can be 100k+ lines), cached 10 min; returns tail/head/offset+limit/grep (context, invert, since/until) or saves the COMPLETE log to a local file (saveToFile); read-only"
+  },
+  {
     "name": "adv_analyze_test_cases_duplicates",
     "description": "Find duplicate test cases using text similarity"
   },

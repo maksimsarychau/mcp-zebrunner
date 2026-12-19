@@ -9,6 +9,7 @@ import { buildChartResponse, type ChartConfig } from "../utils/chart-generator.j
 import { getConfig } from "../utils/config-loader.js";
 import { extractJobSummary } from "../utils/launch-job-build.js";
 import { ArtifactToolHandlers, saveToArtifactLocation } from "./artifact-tools.js";
+import { ConsoleLogToolHandlers } from "./console-log-tools.js";
 import { steeringHint } from "../helpers/steering.js";
 import { ArtifactPathError, MAX_RETURN_BYTES_CAP, extractFileUuid, isImageContentType, safeFileName, compactArtifactSummary, type CompactArtifactSummary } from "../utils/artifacts.js";
 import { DISK_WRITES_DISABLED_MESSAGE, diskWritesAllowed } from "../utils/secure-temp.js";
@@ -74,6 +75,16 @@ export class ZebrunnerReportingToolHandlers {
       this._artifactHandlers = new ArtifactToolHandlers(this.reportingClient, this.tcmClient);
     }
     return this._artifactHandlers;
+  }
+
+  private _consoleLogHandlers: ConsoleLogToolHandlers | null = null;
+
+  /** Launch console (executor) log reader bound to this handler's reporting client. */
+  get consoleLogHandlers(): ConsoleLogToolHandlers {
+    if (!this._consoleLogHandlers) {
+      this._consoleLogHandlers = new ConsoleLogToolHandlers(this.reportingClient);
+    }
+    return this._consoleLogHandlers;
   }
 
   constructor(

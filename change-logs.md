@@ -1,5 +1,25 @@
 # Change Logs
 
+## v9.4.6 — Launch console logs (`adv_get_launch_console_logs`)
+
+### Added
+
+- **`adv_get_launch_console_logs`** — reads the launch **console (CI executor) log** (the "Logs" view of an automation launch; not per-test logs) through the platform `executor-logs` API. The launch uuid is the launch `ciRunId`; attempt uuids are resolved automatically (default: latest run).
+  - **Whole log, any size:** pages through the stream (1000 lines per upstream call; logs can exceed 100k lines), cached for 10 minutes, so follow-up calls with another selector are fast.
+  - **Selectors:** `tail` (default, last 200 lines), `head`, `offset` + `limit` paging, `grep` (regex, `context`, `invert`, `maxMatches` keeps the last matches) and `since`/`until`.
+  - **Everything:** `full=true` returns the entire log inline (up to 8 MiB, clipped with a pointer to `saveToFile` beyond that); `saveToFile=true` / `outputPath` writes the complete log to `zebrunner-artifacts/` or `ZEBRUNNER_ARTIFACT_DIRS` (no 10 MiB cap; refused in HTTP mode unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`).
+  - **URL input:** pass a launch URL as `url` (`…/projects/KEY/automation-launches/ID?launchView=…&attemptId=…`); project, launch and attempt are parsed from it (`attemptId` is the base64 of the attempt uuid).
+  - **Robustness:** unsafe `grep` regexes (nested quantifiers, repeated alternation, backreferences) are refused, lines are tested up to 4000 chars and a grep is stopped after 5 s; failed pages are retried with backoff and download progress is kept for 5 minutes so a retry resumes; `full=true` reports which other selectors it ignored.
+  - `refresh=true` re-downloads (running launches), `maxPages` bounds the download. Read-only; logs may contain secrets printed by the CI job.
+- Reporting client: `getExecutorLogAttempts`, `getExecutorLogsPage`.
+- Tests: unit tests (`tests/unit/console-logs.test.ts`) and routing evals (`tests/eval/eval-console-log-tools.ts`, `npm run test:eval:console-logs`).
+
+### Changed
+
+- Tool inventory: **80** `adv_*` tools (was 79).
+- Package version **9.4.6** (`package.json`, `package-lock.json`, `server.json`, MCP catalogs).
+- Dependencies: `dotenv` 17 → 18, dev `@anthropic-ai/sdk` 0.115 → 1.22 (eval client only).
+
 ## v9.4.5 — Artifact tools and artifact-aware analysis
 
 ### Added
