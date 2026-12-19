@@ -28,12 +28,44 @@ export interface SelectOptions {
   invert?: boolean;
   context?: number;
   maxMatches?: number;
+  /** Override the grep wall-clock budget (tests). */
+  grepTimeBudgetMs?: number;
 }
 
 export class InvalidLogRegexError extends Error {}
 
+/** Per-line cap on the text a regex sees; bounds the work any single line can cost. */
+export const GREP_MAX_LINE_CHARS = 4000;
+/** Wall-clock budget for one grep over the whole log (checked between lines). */
+export const GREP_TIME_BUDGET_MS = 5000;
+
+/**
+ * Best-effort screen for patterns that are prone to catastrophic backtracking.
+ * JavaScript regexes cannot be interrupted, so the dangerous shapes are refused up front:
+ *   - a quantified group whose body itself contains a quantifier, e.g. (a+)+  (.*)*  (a|b*)+
+ *   - a quantified group with alternation, e.g. (a|aa)+
+ *   - backreferences (\1, \k<name>), which can backtrack exponentially
+ * This is not a full proof of safety; GREP_MAX_LINE_CHARS and GREP_TIME_BUDGET_MS bound the rest.
+ */
+export function assertRegexSafe(pattern: string): void {
+  if (/\\(?:[1-9]|k<)/.test(pattern)) {
+    throw new InvalidLogRegexError("grep: backreferences are not supported (risk of catastrophic backtracking)");
+  }
+  const groupQuantified = /\(([^()]*)\)(?:[+*]|\{\d*,\d*\})/g;
+  let m: RegExpExecArray | null;
+  while ((m = groupQuantified.exec(pattern)) !== null) {
+    const body = m[1].replace(/\\./g, "");
+    if (/[+*]|\{\d*,\d*\}/.test(body) || /\|/.test(body)) {
+      throw new InvalidLogRegexError(
+        "grep: nested quantifiers / repeated alternation such as (a+)+ or (a|b)* are not supported (risk of catastrophic backtracking). Simplify the pattern, e.g. use 'Exception|FAILED' without repeating the group.",
+      );
+    }
+  }
+}
+
 export function compileGrep(pattern: string, ignoreCase = true): RegExp {
   if (pattern.length > 500) throw new InvalidLogRegexError("grep pattern is too long (max 500 chars)");
+  assertRegexSafe(pattern);
   try {
     return new RegExp(pattern, ignoreCase ? "i" : "");
   } catch (error) {
@@ -64,8 +96,15 @@ export function selectLines(all: ExecutorLogLine[], opts: SelectOptions): LogSel
     const ctx = Math.max(0, Math.min(opts.context ?? 0, 20));
     const maxMatches = Math.max(1, opts.maxMatches ?? 200);
     const matchIdx: number[] = [];
+    const started = Date.now();
     for (let i = 0; i < total; i++) {
-      const hit = re.test(all[i].message) !== (opts.invert === true);
+      if ((i & 255) === 0 && Date.now() - started > (opts.grepTimeBudgetMs ?? GREP_TIME_BUDGET_MS)) {
+        throw new InvalidLogRegexError(
+          `grep stopped after ${Date.now() - started} ms at line ${i} of ${total}: the pattern is too slow. Use a simpler pattern or narrow with since/until.`,
+        );
+      }
+      const msg = all[i].message;
+      const hit = re.test(msg.length > GREP_MAX_LINE_CHARS ? msg.slice(0, GREP_MAX_LINE_CHARS) : msg) !== (opts.invert === true);
       if (hit) matchIdx.push(i);
     }
     // Keep the LAST matches when over the cap: failures are usually at the end.

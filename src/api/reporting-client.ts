@@ -633,7 +633,10 @@ export class ZebrunnerReportingClient {
     const items = (response?.items ?? []) as any[];
     return {
       items: items.map((i) => ({ instant: String(i?.instant ?? ''), message: String(i?.message ?? '') })),
-      nextPageToken: response?._meta?.nextPageToken || undefined,
+      nextPageToken:
+        typeof response?._meta?.nextPageToken === 'string' && response._meta.nextPageToken.length > 0
+          ? response._meta.nextPageToken
+          : undefined,
     };
   }
 

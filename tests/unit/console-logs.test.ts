@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import type { ExecutorLogLine } from "../../src/api/reporting-client.js";
 import { ConsoleLogToolHandlers } from "../../src/handlers/console-log-tools.js";
+import { ZebrunnerReportingAuthError } from "../../src/types/reporting.js";
 import { InvalidLogRegexError, filterByTime, parseLaunchUrl, renderLines, selectLines } from "../../src/utils/console-logs.js";
 
 const mk = (n: number): ExecutorLogLine[] =>
@@ -175,5 +176,84 @@ describe("ConsoleLogToolHandlers url + full", () => {
     assert.equal(meta.returnedLines, 1500);
     assert.ok(rest.join("\n\n").includes("m1499"));
     assert.equal(meta.truncated, undefined);
+  });
+});
+
+describe("grep ReDoS guards", () => {
+  const all = mk(50);
+  it("refuses nested quantifiers, repeated alternation and backreferences", () => {
+    for (const p of ["(a+)+$", "(.*)*x", "(a|aa)+", "(\\w+\\s?)*$", "(a)\\1"]) {
+      assert.throws(() => selectLines(all, { grep: p }), InvalidLogRegexError, p);
+    }
+  });
+  it("still allows normal patterns", () => {
+    for (const p of ["Exception|FAILED", "(?:ERROR|WARN) boom", "line \\d+", "^\\[\\d+\\]", "(foo)bar"]) {
+      assert.doesNotThrow(() => selectLines(all, { grep: p }), p);
+    }
+  });
+  it("stops when the wall-clock budget is exceeded", () => {
+    assert.throws(() => selectLines(all, { grep: "line", grepTimeBudgetMs: -1 }), /too slow/);
+  });
+  it("only tests the first GREP_MAX_LINE_CHARS of a line", () => {
+    const long = [{ instant: "2026-12-16T00:00:00Z", message: "a".repeat(5000) + "NEEDLE" }];
+    assert.equal(selectLines(long, { grep: "NEEDLE" }).totalMatches, 0);
+  });
+});
+
+describe("ConsoleLogToolHandlers resilience", () => {
+  const lines = Array.from({ length: 3000 }, (_, i) => ({ instant: "2026-12-16T00:00:00Z", message: `m${i}` }));
+  function client(failures: { page: number; times: number; error?: Error }) {
+    const state = { calls: 0, failed: 0 };
+    const c: any = {
+      getProjectId: async () => 7,
+      getLaunch: async () => ({ id: 1, ciRunId: "lu" }),
+      getExecutorLogAttempts: async () => [{ launchUuid: "lu", attemptUuid: "att", storageRemoved: false }],
+      getExecutorLogsPage: async (_l: string, _a: string, o: { pageToken?: string }) => {
+        state.calls++;
+        const start = o.pageToken ? Number(o.pageToken) : 0;
+        if (start / 1000 === failures.page && state.failed < failures.times) {
+          state.failed++;
+          throw failures.error ?? new Error("socket hang up");
+        }
+        const end = Math.min(start + 1000, lines.length);
+        return { items: lines.slice(start, end), nextPageToken: end < lines.length ? String(end) : undefined };
+      },
+    };
+    return { c, state };
+  }
+  const meta = (r: { content: Array<{ text: string }> }) => JSON.parse(r.content[0].text.split("\n\n")[0]);
+
+  it("retries a transient page failure and completes", async () => {
+    const { c, state } = client({ page: 1, times: 2 });
+    const h = new ConsoleLogToolHandlers(c);
+    h.retryBaseDelayMs = 0;
+    const m = meta(await h.getLaunchConsoleLogs({ projectId: 7, launchId: 1, tail: 1 }));
+    assert.equal(m.totalLines, 3000);
+    assert.equal(state.failed, 2);
+  });
+  it("keeps progress when a page keeps failing and resumes on the next call", async () => {
+    const { c, state } = client({ page: 2, times: 3 });
+    const h = new ConsoleLogToolHandlers(c);
+    h.retryBaseDelayMs = 0;
+    const first = await h.getLaunchConsoleLogs({ projectId: 7, launchId: 1, tail: 1 });
+    assert.match(first.content[0].text, /downloaded 2000 lines in 2 pages.*resumes/);
+    const callsAfterFail = state.calls; // pages 0,1 + 3 attempts of page 2
+    const second = await h.getLaunchConsoleLogs({ projectId: 7, launchId: 1, tail: 1 });
+    assert.equal(meta(second).totalLines, 3000);
+    assert.equal(state.calls - callsAfterFail, 1, "only the failed page is fetched again");
+  });
+  it("does not retry auth errors", async () => {
+    const { c, state } = client({ page: 0, times: 99, error: new ZebrunnerReportingAuthError("expired") });
+    const h = new ConsoleLogToolHandlers(c);
+    h.retryBaseDelayMs = 0;
+    const r = await h.getLaunchConsoleLogs({ projectId: 7, launchId: 1 });
+    assert.match(r.content[0].text, /expired/);
+    assert.equal(state.calls, 1);
+  });
+  it("says when full=true ignored other selectors", async () => {
+    const { c } = client({ page: 99, times: 0 });
+    const m = meta(await new ConsoleLogToolHandlers(c).getLaunchConsoleLogs({ projectId: 7, launchId: 1, full: true, grep: "m1", tail: 5 }));
+    assert.match(m.note, /tail, grep were ignored/);
+    assert.equal(m.returnedLines, 3000);
   });
 });
