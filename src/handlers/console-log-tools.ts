@@ -12,6 +12,7 @@
  * saves the complete log to an allow-listed local file.
  */
 import type { ExecutorLogLine, ZebrunnerReportingClient } from "../api/reporting-client.js";
+import { ZebrunnerReportingAuthError, ZebrunnerReportingNotFoundError } from "../types/reporting.js";
 import { formatBytes } from "../utils/artifacts.js";
 import { ArtifactPathError } from "../utils/artifacts.js";
 import { DISK_WRITES_DISABLED_MESSAGE, diskWritesAllowed } from "../utils/secure-temp.js";
@@ -38,6 +39,10 @@ const MAX_INLINE_BYTES = 2 * 1024 * 1024;
 const FULL_INLINE_BYTES = 8 * 1024 * 1024;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 3;
+const PAGE_RETRIES = 3;
+const RETRY_BASE_DELAY_MS = 1000;
+/** Progress kept after a failed download so the retry resumes instead of starting over. */
+const PARTIAL_TTL_MS = 5 * 60 * 1000;
 
 export interface ConsoleLogsInput {
   projectKey?: string;
@@ -75,8 +80,18 @@ interface CachedLog {
   complete: boolean;
 }
 
+interface PartialDownload {
+  lines: ExecutorLogLine[];
+  nextToken?: string;
+  pages: number;
+  at: number;
+}
+
 export class ConsoleLogToolHandlers {
   private cache = new Map<string, CachedLog>();
+  private partial = new Map<string, PartialDownload>();
+  /** Base delay for page retries (exponential); tests set 0. */
+  retryBaseDelayMs = RETRY_BASE_DELAY_MS;
 
   constructor(private reportingClient: ZebrunnerReportingClient) {}
 
@@ -86,29 +101,69 @@ export class ConsoleLogToolHandlers {
     return this.reportingClient.getProjectId(input.projectKey);
   }
 
-  /** Page through the whole log stream (sequential: each page token depends on the previous page). */
+  /** Fetch one page, retrying transient failures (not auth / not-found) with exponential backoff. */
+  private async fetchPageWithRetry(launchUuid: string, attemptUuid: string, pageToken?: string) {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < PAGE_RETRIES; attempt++) {
+      try {
+        return await this.reportingClient.getExecutorLogsPage(launchUuid, attemptUuid, {
+          maxPageSize: PAGE_SIZE,
+          pageToken,
+        });
+      } catch (error) {
+        if (error instanceof ZebrunnerReportingAuthError || error instanceof ZebrunnerReportingNotFoundError) throw error;
+        lastError = error;
+        if (attempt < PAGE_RETRIES - 1 && this.retryBaseDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, this.retryBaseDelayMs * 2 ** attempt));
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  /**
+   * Page through the whole log stream (sequential: each page token depends on the previous page).
+   * Transient page failures are retried; if a page still fails, progress is kept for `partialKey`
+   * so the next call resumes from the failed page instead of re-downloading everything.
+   */
   async fetchAll(
     launchUuid: string,
     attemptUuid: string,
     maxPages: number,
-  ): Promise<{ lines: ExecutorLogLine[]; complete: boolean; pages: number }> {
-    const lines: ExecutorLogLine[] = [];
+    partialKey?: string,
+  ): Promise<{ lines: ExecutorLogLine[]; complete: boolean; pages: number; resumed?: boolean }> {
+    const prior = partialKey ? this.partial.get(partialKey) : undefined;
+    const resumable = prior && Date.now() - prior.at < PARTIAL_TTL_MS ? prior : undefined;
+    const lines: ExecutorLogLine[] = resumable ? resumable.lines : [];
     const seenTokens = new Set<string>();
-    let token: string | undefined;
-    let pages = 0;
-    while (pages < maxPages) {
-      const page = await this.reportingClient.getExecutorLogsPage(launchUuid, attemptUuid, {
-        maxPageSize: PAGE_SIZE,
-        pageToken: token,
-      });
+    let token: string | undefined = resumable?.nextToken;
+    let pages = resumable?.pages ?? 0;
+    const startPages = pages;
+    while (pages - startPages < maxPages) {
+      let page;
+      try {
+        page = await this.fetchPageWithRetry(launchUuid, attemptUuid, token);
+      } catch (error) {
+        if (partialKey && lines.length > 0) {
+          this.partial.set(partialKey, { lines, nextToken: token, pages, at: Date.now() });
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)} (downloaded ${lines.length} lines in ${pages} pages before failing; calling the tool again resumes from there)`,
+          );
+        }
+        throw error;
+      }
       pages++;
       for (const item of page.items) lines.push(item);
       token = page.nextPageToken;
-      if (!token || page.items.length === 0) return { lines, complete: true, pages };
-      if (seenTokens.has(token)) return { lines, complete: false, pages }; // cursor loop guard
+      if (!token || page.items.length === 0) {
+        if (partialKey) this.partial.delete(partialKey);
+        return { lines, complete: true, pages, resumed: !!resumable };
+      }
+      if (seenTokens.has(token)) return { lines, complete: false, pages, resumed: !!resumable }; // cursor loop guard
       seenTokens.add(token);
     }
-    return { lines, complete: false, pages };
+    if (partialKey) this.partial.delete(partialKey);
+    return { lines, complete: false, pages, resumed: !!resumable };
   }
 
   private async getLog(
@@ -121,7 +176,7 @@ export class ConsoleLogToolHandlers {
     if (hit && !opts.refresh && Date.now() - hit.fetchedAt < CACHE_TTL_MS) {
       return { log: hit, fromCache: true };
     }
-    const { lines, complete, pages } = await this.fetchAll(launchUuid, attemptUuid, opts.maxPages);
+    const { lines, complete, pages } = await this.fetchAll(launchUuid, attemptUuid, opts.maxPages, key);
     const log: CachedLog = { lines, complete, fetchedAt: Date.now() };
     this.cache.delete(key);
     this.cache.set(key, log);
@@ -243,6 +298,12 @@ export class ConsoleLogToolHandlers {
       });
       const rendered = renderLines(sel, inlineBytes);
       meta.mode = input.full ? "full" : sel.mode;
+      if (input.full) {
+        const ignored = (["tail", "head", "offset", "grep"] as const).filter((k) => input[k] !== undefined);
+        if (ignored.length > 0) {
+          meta.note = `full=true returns the entire log, so ${ignored.join(", ")} ${ignored.length > 1 ? "were" : "was"} ignored. Drop full to apply ${ignored.length > 1 ? "them" : "it"}.`;
+        }
+      }
       meta.returnedLines = rendered.returnedLines;
       if (sel.totalMatches !== undefined) meta.totalMatches = sel.totalMatches;
       if (sel.truncated || rendered.clippedByBytes) {

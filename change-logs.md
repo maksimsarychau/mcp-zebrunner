@@ -9,6 +9,7 @@
   - **Selectors:** `tail` (default, last 200 lines), `head`, `offset` + `limit` paging, `grep` (regex, `context`, `invert`, `maxMatches` keeps the last matches) and `since`/`until`.
   - **Everything:** `full=true` returns the entire log inline (up to 8 MiB, clipped with a pointer to `saveToFile` beyond that); `saveToFile=true` / `outputPath` writes the complete log to `zebrunner-artifacts/` or `ZEBRUNNER_ARTIFACT_DIRS` (no 10 MiB cap; refused in HTTP mode unless `ZEBRUNNER_ALLOW_DISK_WRITES_HTTP=true`).
   - **URL input:** pass a launch URL as `url` (`…/projects/KEY/automation-launches/ID?launchView=…&attemptId=…`); project, launch and attempt are parsed from it (`attemptId` is the base64 of the attempt uuid).
+  - **Robustness:** unsafe `grep` regexes (nested quantifiers, repeated alternation, backreferences) are refused, lines are tested up to 4000 chars and a grep is stopped after 5 s; failed pages are retried with backoff and download progress is kept for 5 minutes so a retry resumes; `full=true` reports which other selectors it ignored.
   - `refresh=true` re-downloads (running launches), `maxPages` bounds the download. Read-only; logs may contain secrets printed by the CI job.
 - Reporting client: `getExecutorLogAttempts`, `getExecutorLogsPage`.
 - Tests: unit tests (`tests/unit/console-logs.test.ts`) and routing evals (`tests/eval/eval-console-log-tools.ts`, `npm run test:eval:console-logs`).
